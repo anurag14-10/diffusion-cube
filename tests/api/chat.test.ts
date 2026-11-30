@@ -104,9 +104,9 @@ beforeEach(() => {
   rateLimitAllowed = true;
   publishedRow = null;
   vi.mocked(buildGrounding).mockReset();
-  vi.mocked(buildGrounding).mockResolvedValue({ kind: 'situation', text: 'GROUNDING-SENTINEL', slugs: [] });
+  vi.mocked(buildGrounding).mockResolvedValue({ kind: 'situation', group: 'own_situation', text: 'GROUNDING-SENTINEL', slugs: [] });
   vi.mocked(openPathwayGrounding).mockReset();
-  vi.mocked(openPathwayGrounding).mockImplementation(async ({ doc }) => ({ writeUp: `WRITE-UP-OF:${doc.slug}`, sources: '', stable: true }));
+  vi.mocked(openPathwayGrounding).mockImplementation(async ({ doc }) => ({ writeUp: `WRITE-UP-OF:${doc.slug}`, stable: true, group: null }));
   vi.mocked(getPublishedDocument).mockReset();
   vi.mocked(getPublishedDocument).mockImplementation(async (slug: string) => (slug === 'mahavistaar' ? MAHA_DOC : null));
   vi.mocked(buildOverview).mockReset();
@@ -231,7 +231,7 @@ describe('POST /api/chat — library mode (public /explore)', () => {
 
     const args = streamArgs();
     expect(args.model).toBe('claude-sonnet-5-5');
-    expect(args.max_tokens).toBe(1536);
+    expect(args.max_tokens).toBe(3072);
     // Sonnet 5.5 thinks by default and 400s on 'disabled'; between_tools keeps
     // replies thinking-off as on Sonnet 4.6 (lib/models.ts).
     expect(args.thinking).toEqual({ type: 'between_tools' });
@@ -357,7 +357,7 @@ describe('POST /api/chat — library mode (public /explore)', () => {
     expect(anthropic.stream).not.toHaveBeenCalled();
   });
   it("grounds an open pathway's chat in its write-up alone — never its original documents", async () => {
-    vi.mocked(openPathwayGrounding).mockResolvedValue({ writeUp: 'WHOLE WRITE-UP', stable: true });
+    vi.mocked(openPathwayGrounding).mockResolvedValue({ writeUp: 'WHOLE WRITE-UP', stable: true, group: 'detail' });
     const res = await post({ mode: 'library', messages: [userMsg('Which telephony vendor?')], pathwayId: 'mahavistaar' });
     expect(res.status).toBe(200);
     expect(openPathwayGrounding).toHaveBeenCalledWith({ doc: MAHA_DOC, messages: [userMsg('Which telephony vendor?')], flow: 'explore' });
@@ -368,7 +368,7 @@ describe('POST /api/chat — library mode (public /explore)', () => {
   });
 
   it('puts write-up passages chosen for the latest question after the cache break, not in the cached part', async () => {
-    vi.mocked(openPathwayGrounding).mockResolvedValue({ writeUp: 'PASSAGES FOR THIS QUESTION', stable: false });
+    vi.mocked(openPathwayGrounding).mockResolvedValue({ writeUp: 'PASSAGES FOR THIS QUESTION', stable: false, group: 'detail' });
     const res = await post({ mode: 'library', messages: [userMsg('Who paid for it?')], pathwayId: 'mahavistaar' });
     expect(res.status).toBe(200);
     const system = streamArgs().system as { text: string; cache_control?: unknown }[];
@@ -379,7 +379,7 @@ describe('POST /api/chat — library mode (public /explore)', () => {
   });
 
   it('grounds the library chat (no pathway open) in lessons retrieved across pathways', async () => {
-    vi.mocked(buildGrounding).mockResolvedValue({ kind: 'broad', text: 'ACROSS-SENTINEL', slugs: ['a', 'b'] });
+    vi.mocked(buildGrounding).mockResolvedValue({ kind: 'broad', group: 'compare', text: 'ACROSS-SENTINEL', slugs: ['a', 'b'] });
     const res = await post({ mode: 'library', messages: [userMsg('How did teams share data?')] });
     expect(res.status).toBe(200);
     expect(buildGrounding).toHaveBeenCalledWith({
@@ -391,6 +391,27 @@ describe('POST /api/chat — library mode (public /explore)', () => {
     expect(system).toContain('[mahavistaar]');
     expect(system).toContain('ACROSS-SENTINEL');
   });
+  // docs/features/response-groups/
+  it('shapes the library overview reply by the group retrieval picked, after the cache break', async () => {
+    vi.mocked(buildGrounding).mockResolvedValue({ kind: 'broad', group: 'context', text: 'DISCOVERY-SENTINEL', slugs: ['a'] });
+    await (await post({ mode: 'library', messages: [userMsg('Any voice AI for smallholder farmers?')] })).text();
+    const system = streamArgs().system as { text: string }[];
+    expect(system[0].text).not.toContain('# Shape of this answer');
+    expect(system[1].text).toContain('# Shape of this answer');
+    expect(system[1].text).toContain('Never imply the list covers every deployment that exists');
+  });
+
+  it('shapes an open-pathway follow-up by its group, and leaves the opening teaser unshaped', async () => {
+    vi.mocked(openPathwayGrounding).mockResolvedValue({ writeUp: 'WHOLE WRITE-UP', stable: true, group: 'overview' });
+    await (await post({ mode: 'library', messages: [userMsg('Give me an overview of this')], pathwayId: 'mahavistaar' })).text();
+    expect(systemText(streamArgs().system)).toContain('**Status, scale and outcomes**');
+
+    anthropic.stream.mockClear();
+    vi.mocked(openPathwayGrounding).mockResolvedValue({ writeUp: 'WHOLE WRITE-UP', stable: true, group: null });
+    await (await post({ mode: 'library', messages: [], pathwayId: 'mahavistaar' })).text();
+    expect(systemText(streamArgs().system)).not.toContain('# Shape of this answer');
+  });
+
   it("404s 'index' — the index file is never a pathway", async () => {
     const res = await post({ mode: 'library', messages: [], pathwayId: 'index' });
     expect(res.status).toBe(404);
@@ -658,6 +679,22 @@ describe('POST /api/chat — signed-in modes: happy paths', () => {
       cache_creation_tokens: FAKE_USAGE.cache_creation_input_tokens,
       ok: true,
     });
+  });
+
+  it('shapes an Explorer companion reply by the group retrieval picked; own_situation keeps the usual flow', async () => {
+    session = createSupabaseMock({ user: USER, tables: { user_roles: rolesTable(['adopter']) } });
+    vi.mocked(createClient).mockResolvedValue(session.client);
+    vi.mocked(buildGrounding).mockResolvedValue({ kind: 'specific', group: 'detail', text: 'G', slugs: ['maha'] });
+    await (await post({ mode: 'companion', messages: [userMsg()] })).text();
+    let system = streamArgs().system as { text: string }[];
+    expect(system[0].text).not.toContain('# Shape of this answer');
+    expect(system[1].text).toContain('first sentence answers the specific question directly');
+
+    anthropic.stream.mockClear();
+    vi.mocked(buildGrounding).mockResolvedValue({ kind: 'situation', group: 'own_situation', text: 'G', slugs: [] });
+    await (await post({ mode: 'companion', messages: [userMsg()] })).text();
+    system = streamArgs().system as { text: string }[];
+    expect(systemText(system)).not.toContain('# Shape of this answer');
   });
 
   it('grounds the Explorer companion in what retrieval selects for the message — never the whole corpus', async () => {

@@ -23,9 +23,11 @@ import { embedTexts } from '@/lib/embeddings';
 import { recordAiUsage } from '@/lib/ai-usage';
 import { getPublishedDocuments, listPublished, type PublishedCard } from '@/lib/pathway-store';
 import {
-  buildGrounding, classifyQuery, CLASSIFIER_MODEL, groupPatterns, openPathwayGrounding, RELAX_BELOW_PATHWAYS, type UnitHit,
+  buildGrounding, classifyQuery, CLASSIFIER_MODEL, groupPatterns, matchContext, openPathwayGrounding, reconcile, RELAX_BELOW_PATHWAYS, type UnitHit,
 } from '@/lib/retrieval';
-import { BROAD_DEEP_PATHWAYS, BROAD_UNITS_PER_PATHWAY, TOKEN_BUDGETS } from '@/lib/retrieval-budgets';
+import {
+  BROAD_DEEP_PATHWAYS, BROAD_UNITS_PER_PATHWAY, DISCOVERY_EXTRA_PATHWAYS, DISCOVERY_FULL_PATHWAYS, DISCOVERY_LESSONS_PER_PATHWAY, TOKEN_BUDGETS,
+} from '@/lib/retrieval-budgets';
 import { estimateTokens } from '@/lib/tokens';
 
 const card = (slug: string, sector = 'Agriculture'): PublishedCard => ({
@@ -102,7 +104,7 @@ describe('classifyQuery', () => {
   it('calls Haiku with forced tool use, thinking off and low effort, and records usage', async () => {
     classifierSays({ kind: 'patterns', pathway_slugs: [], dimension: 'institution', stage: 'Pilot', unit_types: ['Failure and Fix'], search_text: 'what goes wrong at pilot' });
     const c = await classifyQuery({ messages: msgs('What usually goes wrong at Pilot on the institution side?'), surface: 'analyse', published: PUBLISHED });
-    expect(c).toEqual({ kind: 'patterns', slugs: [], dimension: 'institution', stage: 'Pilot', unitTypes: ['Failure and Fix'], searchText: 'what goes wrong at pilot', fromModel: true });
+    expect(c).toEqual({ kind: 'patterns', group: 'compare', slugs: [], dimension: 'institution', stage: 'Pilot', unitTypes: ['Failure and Fix'], searchText: 'what goes wrong at pilot', fromModel: true });
     const req = anthropic.create.mock.calls[0][0];
     expect(req.model).toBe('claude-haiku-5-5');
     expect(req.thinking).toEqual({ type: 'disabled' });
@@ -155,15 +157,15 @@ describe('classifyQuery', () => {
   it('with a pathway open, takes only the search text and scope from Haiku and stays on that pathway', async () => {
     classifierSays({ kind: 'broad', pathway_slugs: ['naya'], dimension: 'institution', scope: 'detail', search_text: 'who funded MahaVISTAAR' });
     const c = await classifyQuery({ messages: msgs('who paid for it?'), surface: 'explore-pathway', published: PUBLISHED, openSlug: 'maha' });
-    expect(c).toEqual({ kind: 'specific', slugs: ['maha'], scope: 'detail', searchText: 'who funded MahaVISTAAR', fromModel: true });
+    expect(c).toEqual({ kind: 'specific', group: 'detail', slugs: ['maha'], scope: 'detail', searchText: 'who funded MahaVISTAAR', fromModel: true });
     expect(recordAiUsage).toHaveBeenCalledWith(expect.objectContaining({ mode: 'retrieval-classify', flow: 'explore' }));
   });
 
-  it('reads the overview scope, and ignores an unknown one', async () => {
+  it('reads the overview scope with no group, and treats an unknown scope as detail', async () => {
     classifierSays({ kind: 'specific', pathway_slugs: ['maha'], scope: 'overview', search_text: 'MahaVISTAAR' });
-    expect((await classifyQuery({ messages: msgs('Give me details about mahavistar'), surface: 'analyse', published: PUBLISHED })).scope).toBe('overview');
+    expect(await classifyQuery({ messages: msgs('Give me details about mahavistar'), surface: 'analyse', published: PUBLISHED })).toMatchObject({ group: 'overview', scope: 'overview' });
     classifierSays({ kind: 'specific', pathway_slugs: ['maha'], scope: 'everything', search_text: 'x' });
-    expect((await classifyQuery({ messages: msgs('q'), surface: 'analyse', published: PUBLISHED })).scope).toBeUndefined();
+    expect(await classifyQuery({ messages: msgs('q'), surface: 'analyse', published: PUBLISHED })).toMatchObject({ group: 'detail', scope: 'detail' });
   });
 });
 
@@ -221,8 +223,8 @@ describe('buildGrounding', () => {
     expect(estimateTokens(LONG_WRITE_UP)).toBeGreaterThan(TOKEN_BUDGETS.specificOne);
   });
 
-  it('UC2: top units, each credited, from at most 8 pathways', async () => {
-    classifierSays({ kind: 'broad', pathway_slugs: [], search_text: 'data sharing' });
+  it('UC2 (compare): top units, each credited, from at most 8 pathways', async () => {
+    classifierSays({ kind: 'broad', group: 'compare', pathway_slugs: [], search_text: 'data sharing' });
     units = Array.from({ length: 10 }, (_, i) => unit(`p${i}`, 1));
     const g = await buildGrounding({ surface: 'explore-overview', messages: msgs('How did deployments get departments to share data?') });
     expect(g.kind).toBe('broad');
@@ -234,16 +236,16 @@ describe('buildGrounding', () => {
     expect(args).toMatchObject({ query_embedding: '[0.1,0.2]', query_text: 'data sharing', match_count: 40, filter_slugs: null });
   });
 
-  it(`UC2: at most ${BROAD_UNITS_PER_PATHWAY} lessons from any one pathway, so others aren't crowded out`, async () => {
-    classifierSays({ kind: 'broad', pathway_slugs: [], search_text: 'data sharing' });
+  it(`UC2 (compare): at most ${BROAD_UNITS_PER_PATHWAY} lessons from any one pathway, so others aren't crowded out`, async () => {
+    classifierSays({ kind: 'broad', group: 'compare', pathway_slugs: [], search_text: 'data sharing' });
     units = [...Array.from({ length: 12 }, (_, i) => unit('maha', i + 1)), unit('naya', 1)];
     const g = await buildGrounding({ surface: 'explore-overview', messages: msgs('q') });
     expect(g.text.split('(maha), Unit').length - 1).toBe(BROAD_UNITS_PER_PATHWAY);
     expect(g.text).toContain('(naya), Unit 1');
   });
 
-  it(`UC2: adds passages from the ${BROAD_DEEP_PATHWAYS} closest write-ups, skipping lessons already listed`, async () => {
-    classifierSays({ kind: 'broad', pathway_slugs: [], search_text: 'telephony vendor' });
+  it(`UC2 (compare): adds passages from the ${BROAD_DEEP_PATHWAYS} closest write-ups, skipping lessons already listed`, async () => {
+    classifierSays({ kind: 'broad', group: 'compare', pathway_slugs: [], search_text: 'telephony vendor' });
     units = [unit('maha', 1), unit('naya', 1), unit('blue-dots', 1), unit('fourth', 1)];
     vi.mocked(getPublishedDocuments).mockImplementation(async (slugs: string[]) => slugs.map((s) => doc(s, LONG_WRITE_UP)));
     const g = await buildGrounding({ surface: 'explore-overview', messages: msgs('Which telephony vendors did deployments use?') });
@@ -256,8 +258,8 @@ describe('buildGrounding', () => {
     expect(g.writeUps).toEqual({ maha: 'passages', naya: 'passages', 'blue-dots': 'passages' });
   });
 
-  it('UC2: past TOKEN_BUDGETS.broadUnits, lessons are listed by title only', async () => {
-    classifierSays({ kind: 'broad', pathway_slugs: [], search_text: 'x' });
+  it('UC2 (compare): past TOKEN_BUDGETS.broadUnits, lessons are listed by title only', async () => {
+    classifierSays({ kind: 'broad', group: 'compare', pathway_slugs: [], search_text: 'x' });
     const big = 'word '.repeat(4_000);
     units = Array.from({ length: 6 }, (_, i) => unit(`p${i}`, 1, { body: big, title: `Lesson ${i}` }));
     const g = await buildGrounding({ surface: 'explore-overview', messages: msgs('q') });
@@ -367,9 +369,9 @@ describe('buildGrounding', () => {
     const lines = vi.mocked(console.info).mock.calls.filter((c) => c[0] === '[retrieval] routed');
     expect(lines).toHaveLength(1);
     expect(JSON.parse(lines[0][1] as string)).toEqual({
-      surface: 'explore-overview', flow: 'explore', open_slug: null, kind: 'broad', from_model: true, named_slugs: [],
+      surface: 'explore-overview', flow: 'explore', open_slug: null, kind: 'broad', group: 'problem', context: null, from_model: true, named_slugs: [],
       dimension: null, stage: 'Pilot', unit_types: [], scope: null, search_text: 'data sharing',
-      filtered_pathways: 1, relaxed: true, result_slugs: ['maha'], write_ups: { maha: 'passages' }, grounding_tokens: expect.any(Number),
+      filtered_pathways: 1, relaxed: true, result_slugs: ['maha'], write_ups: {}, grounding_tokens: expect.any(Number),
     });
   });
 
@@ -384,17 +386,37 @@ describe('buildGrounding', () => {
 describe('openPathwayGrounding (library chat with a pathway open)', () => {
   const asDoc = (content: string) => ({ slug: 'maha', title: 'MAHA', content, contributor_org: 'Org', created_at: '2026-02-01T00:00:00Z' });
 
-  it('a write-up that fits goes whole and cacheable, with no model, embedding or originals lookup', async () => {
+  it('a write-up that fits goes whole and cacheable — Haiku only says overview or detail; no embedding or originals lookup', async () => {
     docChunks = [{ section: 'S', text: 'S\nVoice line.', similarity: 0.4 }];
+    classifierSays({ kind: 'specific', group: 'detail', pathway_slugs: ['maha'], search_text: 'telephony vendor' });
     const g = await openPathwayGrounding({ doc: asDoc('# maha doc\n\nShort write-up.\n\n## Source Trace\n\nsecret.pdf'), messages: msgs('Which telephony vendor?') });
-    expect(Object.keys(g).sort()).toEqual(['stable', 'writeUp']);
+    expect(Object.keys(g).sort()).toEqual(['group', 'stable', 'writeUp']);
+    expect(g.group).toBe('detail');
     expect(g.stable).toBe(true);
     expect(g.writeUp).toContain('Short write-up.');
     expect(g.writeUp).toContain('First published: 2026-02-01');
     expect(g.writeUp).not.toMatch(/source trace|secret\.pdf/i);
     expectNoOriginals(g.writeUp);
-    expect(anthropic.create).not.toHaveBeenCalled();
+    expect(anthropic.create).toHaveBeenCalledTimes(1);
     expect(embedTexts).not.toHaveBeenCalled();
+  });
+
+  it('the opening turn has no group (it keeps its own short teaser), with no model call', async () => {
+    const g = await openPathwayGrounding({ doc: asDoc('# maha doc\n\nShort write-up.'), messages: [] });
+    expect(g.group).toBeNull();
+    expect(anthropic.create).not.toHaveBeenCalled();
+  });
+
+  it('a follow-up asking for an overview is the overview group, even when the write-up goes whole', async () => {
+    classifierSays({ kind: 'specific', group: 'overview', pathway_slugs: ['maha'], search_text: 'MahaVISTAAR overview' });
+    const g = await openPathwayGrounding({ doc: asDoc('# maha doc\n\nShort write-up.'), messages: msgs('Give me an overview of this') });
+    expect(g.group).toBe('overview');
+  });
+
+  it('a failed classifier on a follow-up falls back to the detail group', async () => {
+    anthropic.create.mockRejectedValue(new Error('overloaded'));
+    const g = await openPathwayGrounding({ doc: asDoc('# maha doc\n\nShort write-up.'), messages: msgs('who paid?') });
+    expect(g.group).toBe('detail');
   });
 
   it('a long write-up: Haiku rewrites the follow-up and the passages it needs go per-turn', async () => {
@@ -422,5 +444,204 @@ describe('openPathwayGrounding (library chat with a pathway open)', () => {
     expect(g.writeUp).toContain('an overview, not the whole write-up');
     expect(anthropic.create).not.toHaveBeenCalled();
     expect(embedTexts).not.toHaveBeenCalled();
+  });
+});
+
+// docs/features/response-groups/
+describe('answer groups', () => {
+  describe('reconcile: the group decides, the kind follows', () => {
+    it.each([
+      // [model kind, model group, named slugs, surface] → [kind, group, scope]
+      ['specific', 'overview', ['maha'], 'analyse', 'specific', 'overview', 'overview'],
+      ['broad', 'detail', ['maha'], 'explore-overview', 'specific', 'detail', 'detail'],
+      ['specific', 'overview', [], 'analyse', 'broad', 'problem', undefined],
+      ['specific', 'detail', [], 'explore-overview', 'broad', 'problem', undefined],
+      ['situation', 'problem', [], 'analyse', 'broad', 'problem', undefined],
+      ['specific', 'context', ['maha'], 'analyse', 'broad', 'context', undefined],
+      ['situation', 'own_situation', [], 'analyse', 'situation', 'own_situation', undefined],
+      ['situation', 'own_situation', [], 'explore-overview', 'broad', 'problem', undefined],
+      ['patterns', 'compare', [], 'analyse', 'patterns', 'compare', undefined],
+      ['specific', 'compare', ['maha', 'naya'], 'analyse', 'specific', 'compare', 'detail'],
+      ['specific', 'compare', ['maha'], 'analyse', 'broad', 'compare', undefined],
+      // No group from the model: read off the kind.
+      ['broad', undefined, [], 'analyse', 'broad', 'problem', undefined],
+      ['patterns', undefined, [], 'analyse', 'patterns', 'compare', undefined],
+      ['situation', undefined, [], 'analyse', 'situation', 'own_situation', undefined],
+    ] as const)('%s + %s (%j, %s) → %s / %s', (kind, group, named, surface, outKind, outGroup, outScope) => {
+      const r = reconcile({ kind, group, named: [...named], surface });
+      expect(r).toEqual({ kind: outKind, group: outGroup, ...(outScope ? { scope: outScope } : {}) });
+    });
+  });
+
+  describe('classifyQuery', () => {
+    it('asks Haiku for the group, with the context only meaningful for a context question', async () => {
+      classifierSays({ kind: 'broad', group: 'context', context: { technology: 'voice', population: 'smallholder farmers', sector: '  ', extra: 'x' }, pathway_slugs: [], search_text: 'voice AI smallholder farmers' });
+      const c = await classifyQuery({ messages: msgs('Have any voice based AI implementations been deployed for smallholder farmers?'), surface: 'explore-overview', published: PUBLISHED });
+      expect(c).toMatchObject({ kind: 'broad', group: 'context', context: { technology: 'voice', population: 'smallholder farmers' } });
+      expect(c.context).not.toHaveProperty('sector');
+      expect(c.context).not.toHaveProperty('extra');
+      const schema = anthropic.create.mock.calls[0][0].tools[0].input_schema;
+      expect(schema.required).toContain('group');
+      expect(schema.properties.group.enum).toEqual(['problem', 'context', 'overview', 'detail', 'own_situation', 'compare']);
+    });
+
+    it('drops a context the model gave for any other group', async () => {
+      classifierSays({ kind: 'broad', group: 'problem', context: { sector: 'agriculture' }, pathway_slugs: [], search_text: 'agri advisory' });
+      const c = await classifyQuery({ messages: msgs('I want to implement agri advisory for farmers. Is there any implementation?'), surface: 'analyse', published: PUBLISHED });
+      expect(c.group).toBe('problem');
+      expect(c).not.toHaveProperty('context');
+    });
+
+    it('ignores an unknown group and reads it off the kind', async () => {
+      classifierSays({ kind: 'specific', group: 'gossip', pathway_slugs: ['maha'], search_text: 'x' });
+      expect(await classifyQuery({ messages: msgs('q'), surface: 'analyse', published: PUBLISHED })).toMatchObject({ kind: 'specific', group: 'detail' });
+    });
+
+    it('an overview of a pathway it can\'t find becomes a problem question', async () => {
+      classifierSays({ kind: 'specific', group: 'overview', pathway_slugs: ['ghost'], search_text: 'ghost' });
+      expect(await classifyQuery({ messages: msgs('Give me an overview of Ghost'), surface: 'analyse', published: PUBLISHED })).toMatchObject({ kind: 'broad', group: 'problem' });
+    });
+
+    it.each([
+      ['analyse', 'own_situation'],
+      ['explore-overview', 'problem'],
+    ] as const)('the %s default group, when Haiku fails, is %s', async (surface, group) => {
+      anthropic.create.mockRejectedValue(new Error('overloaded'));
+      expect((await classifyQuery({ messages: msgs('hello'), surface, published: PUBLISHED })).group).toBe(group);
+    });
+
+    it('a document and the contributor chat are always about the user\'s own situation', async () => {
+      expect((await classifyQuery({ messages: msgs('q'), surface: 'document', published: PUBLISHED })).group).toBe('own_situation');
+      expect((await classifyQuery({ messages: msgs('q'), surface: 'contribute', published: PUBLISHED })).group).toBe('own_situation');
+    });
+  });
+
+  describe('matchContext', () => {
+    const cards: PublishedCard[] = [
+      { ...card('maha'), title: 'MahaVISTAAR', description: 'A phone advisory service for farmers', location: 'Pune, India', tags: ['Voice AI', 'Agri Advisory'] },
+      { ...card('kenya-voice'), title: 'African Voice AI', description: 'Voice assistants for smallholder farmers', location: 'Nairobi, Kenya', tags: ['Voice AI'] },
+      { ...card('blue-dots', 'Health'), title: 'Blue Dots', description: 'Shared infrastructure for health workers', location: 'Bengaluru, India', tags: ['Health workers'] },
+    ];
+
+    it('keeps pathways that fall within every part of the context, plurals and noise words aside', () => {
+      expect(matchContext(cards, { technology: 'voice-based AI', population: 'smallholder farmers' })).toEqual(['maha', 'kenya-voice']);
+      expect(matchContext(cards, { technology: 'voice', location: 'Kenya' })).toEqual(['kenya-voice']);
+      expect(matchContext(cards, { sector: 'health', location: 'India' })).toEqual(['blue-dots']);
+    });
+
+    it('matches nothing when no card falls within the context', () => {
+      expect(matchContext(cards, { location: 'Brazil' })).toEqual([]);
+    });
+
+    it('is null when the context names nothing to check', () => {
+      expect(matchContext(cards, undefined)).toBeNull();
+      expect(matchContext(cards, {})).toBeNull();
+      expect(matchContext(cards, { technology: 'AI system' })).toBeNull();
+    });
+  });
+
+  describe('discovery grounding (problem / context)', () => {
+    const IDENTITY_DOC = (slug: string) =>
+      [
+        '---\ntitle: T\n---',
+        `# ${slug}\n\nOpening paragraph of ${slug}.`,
+        `## Section 1 — Pathway identity\n\n| Field | Value |\n|---|---|\n| Population served | Farmers of ${slug} |\n| Scale achieved | 1 lakh calls |`,
+        '## Section 3 — Micro-innovations\n\n**1. A lesson**\n- Decision: deep detail that should not be in a discovery card.',
+        '## Source Trace\n\nsecret.pdf',
+      ].join('\n\n');
+
+    beforeEach(() => {
+      vi.mocked(getPublishedDocuments).mockImplementation(async (slugs: string[]) => slugs.map((s) => doc(s, IDENTITY_DOC(s))));
+    });
+
+    it('problem: each pathway\'s identity and its matching lessons, not the rest of its write-up', async () => {
+      classifierSays({ kind: 'broad', group: 'problem', pathway_slugs: [], search_text: 'reduce LLM cost' });
+      units = [unit('maha', 1), unit('maha', 2), unit('maha', 3), unit('naya', 4)];
+      const g = await buildGrounding({ surface: 'explore-overview', messages: msgs('I want to reduce the LLM cost') });
+      expect(g).toMatchObject({ kind: 'broad', group: 'problem', slugs: ['maha', 'naya'] });
+      expect(g.text).toContain('# Pathway: maha');
+      expect(g.text).toContain('Contributed by: Org');
+      expect(g.text).toContain('#### Pathway identity');
+      expect(g.text).toContain('Farmers of maha');
+      expect(g.text).toContain('Sector: Agriculture');
+      expect(g.text).toContain('#### Parts of it that bear on the question');
+      expect(g.text.split('(maha), Unit').length - 1).toBe(DISCOVERY_LESSONS_PER_PATHWAY);
+      expect(g.text).not.toContain('deep detail that should not be');
+      expect(g.text).not.toMatch(/source trace|secret\.pdf/i);
+      expect(g.text).not.toContain('Lessons across pathways');
+      expectNoOriginals(g.text);
+    });
+
+    it(`describes at most ${DISCOVERY_FULL_PATHWAYS} pathways in full and names ${DISCOVERY_EXTRA_PATHWAYS} more by title`, async () => {
+      const many = Array.from({ length: 10 }, (_, i) => card(`p${i}`));
+      vi.mocked(listPublished).mockResolvedValue(many);
+      classifierSays({ kind: 'broad', group: 'problem', pathway_slugs: [], search_text: 'x' });
+      units = many.map((c) => unit(c.slug, 1));
+      const g = await buildGrounding({ surface: 'explore-overview', messages: msgs('q') });
+      expect(getPublishedDocuments).toHaveBeenCalledWith(['p0', 'p1', 'p2', 'p3', 'p4']);
+      expect(g.slugs).toEqual(['p0', 'p1', 'p2', 'p3', 'p4']);
+      expect(g.text).toContain('## Also found, by title only');
+      expect(g.text).toContain('- P7 (p7)');
+      expect(g.text).not.toContain('(p8)');
+    });
+
+    it('context: metadata matches come first and the scope line states the exact count', async () => {
+      const cards: PublishedCard[] = [
+        { ...card('maha'), tags: ['Voice AI'], description: 'advisory for farmers' },
+        { ...card('kenya'), tags: ['Voice AI'], description: 'assistant for smallholder farmers' },
+        { ...card('blue-dots', 'Health'), description: 'health workers' },
+      ];
+      vi.mocked(listPublished).mockResolvedValue(cards);
+      classifierSays({ kind: 'broad', group: 'context', context: { technology: 'voice', population: 'farmers' }, pathway_slugs: [], search_text: 'voice AI farmers' });
+      // Search ranks a non-matching pathway first and misses one that matches.
+      units = [unit('blue-dots', 1), unit('maha', 1)];
+      const g = await buildGrounding({ surface: 'explore-overview', messages: msgs('Any voice AI for farmers?') });
+      expect(g.group).toBe('context');
+      expect(g.slugs).toEqual(['maha', 'kenya', 'blue-dots']);
+      expect(g.text).toContain('Scope: 2 of the 3 published pathways list this context (population: farmers; technology: voice)');
+      expect(g.text).toContain('never call the list complete');
+      expect(g.text).toContain('say "at least 2" rather than an exact total');
+      expect(g.text).toContain('came from a text search');
+      // A context question carries no lessons — only what each pathway is.
+      expect(g.text).not.toContain('#### Parts of it that bear on the question');
+    });
+
+    it('context: when no pathway\'s metadata matches, says so and leans on the search', async () => {
+      classifierSays({ kind: 'broad', group: 'context', context: { location: 'Brazil' }, pathway_slugs: [], search_text: 'AI in Brazil' });
+      units = [unit('maha', 1)];
+      const g = await buildGrounding({ surface: 'explore-overview', messages: msgs('Anything deployed in Brazil?') });
+      expect(g.text).toContain('Scope: none of the 3 published pathways lists this context (location: Brazil)');
+      expect(g.slugs).toEqual(['maha']);
+    });
+
+    it('a write-up with no identity section falls back to its opening', async () => {
+      vi.mocked(getPublishedDocuments).mockImplementation(async (slugs: string[]) => slugs.map((s) => doc(s, `# ${s}\n\nOnly an opening paragraph.`)));
+      classifierSays({ kind: 'broad', group: 'problem', pathway_slugs: [], search_text: 'x' });
+      units = [unit('maha', 1)];
+      const g = await buildGrounding({ surface: 'explore-overview', messages: msgs('q') });
+      expect(g.text).toContain('#### Opening of the write-up');
+      expect(g.text).toContain('Only an opening paragraph.');
+    });
+
+    it('nothing found: the plain no-match line', async () => {
+      classifierSays({ kind: 'broad', group: 'problem', pathway_slugs: [], search_text: 'quantum farming' });
+      const g = await buildGrounding({ surface: 'analyse', messages: msgs('quantum farming?') });
+      expect(g.text).toMatch(/No published pathway documents anything/);
+      expect(g.group).toBe('problem');
+    });
+
+    it('keeps each card within its identity budget', async () => {
+      const huge = `# maha\n\nOpening.\n\n## Section 1 — Pathway identity\n\n${'identity fact. '.repeat(3_000)}`;
+      vi.mocked(getPublishedDocuments).mockImplementation(async (slugs: string[]) => slugs.map((s) => doc(s, huge)));
+      classifierSays({ kind: 'broad', group: 'context', pathway_slugs: [], search_text: 'x' });
+      units = [unit('maha', 1)];
+      const g = await buildGrounding({ surface: 'explore-overview', messages: msgs('q') });
+      expect(estimateTokens(g.text)).toBeLessThan(TOKEN_BUDGETS.discoveryIdentity + 500);
+    });
+  });
+
+  it('a grounding with nothing published still carries the surface\'s default group', async () => {
+    vi.mocked(listPublished).mockResolvedValue([]);
+    expect((await buildGrounding({ surface: 'explore-overview', messages: msgs('x') })).group).toBe('problem');
   });
 });

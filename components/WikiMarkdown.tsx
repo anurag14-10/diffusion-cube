@@ -168,14 +168,27 @@ export default function WikiMarkdown({ markdown, links = false }: { markdown: st
     }
     if (/^([-*]|\d+\.)\s+/.test(trimmed)) {
       const ordered = /^\d+\./.test(trimmed);
+      const start = ordered ? parseInt(trimmed, 10) : 1;
       const items: string[] = [];
-      while (i < lines.length && /^([-*]|\d+\.)\s+/.test(lines[i].trim())) {
-        items.push(lines[i].trim().replace(/^([-*]|\d+\.)\s+/, ''));
-        i++;
+      while (i < lines.length) {
+        if (/^([-*]|\d+\.)\s+/.test(lines[i].trim())) {
+          items.push(lines[i].trim().replace(/^([-*]|\d+\.)\s+/, ''));
+          i++;
+          continue;
+        }
+        // Numbered items separated by blank lines are still one list —
+        // otherwise each would restart at 1.
+        let j = i;
+        while (j < lines.length && !lines[j].trim()) j++;
+        if (ordered && j > i && j < lines.length && /^\d+\.\s+/.test(lines[j].trim())) {
+          i = j;
+          continue;
+        }
+        break;
       }
       blocks.push(
         ordered ? (
-          <ol key={key++} className="my-2 list-decimal space-y-1 pl-5 text-sm leading-relaxed text-ink">
+          <ol key={key++} start={start} className="my-2 list-decimal space-y-1 pl-5 text-sm leading-relaxed text-ink">
             {items.map((item, ii) => (
               <li key={ii}>{renderInline(item, links)}</li>
             ))}

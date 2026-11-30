@@ -25,7 +25,7 @@ describe('parsePlanMarkdown', () => {
       { type: 'h3', text: 'Section 1' },
       { type: 'paragraph', text: 'First line of a paragraph wrapped onto a second line.' },
       { type: 'bullets', items: ['one', 'two'] },
-      { type: 'numbered', items: ['first', 'second'] },
+      { type: 'numbered', start: 1, items: ['first', 'second'] },
       { type: 'table', headers: ['Dimension', 'Explore'], rows: [['Persona', '●●○'], ['Solution', '○']] },
     ]);
   });
@@ -80,9 +80,44 @@ describe('parsePlanMarkdown', () => {
     expect(blocks.every((b) => b.type === 'paragraph')).toBe(true);
   });
 
-  it('does not treat a "#" h1 or "####" as a heading (outside the subset)', () => {
-    expect(parsePlanMarkdown('# Title')).toEqual([{ type: 'paragraph', text: '# Title' }]);
-    expect(parsePlanMarkdown('#### Deep')).toEqual([{ type: 'paragraph', text: '#### Deep' }]);
+  it('parses "#" and "####" headings; "#####" stays text', () => {
+    expect(parsePlanMarkdown('# Title')).toEqual([{ type: 'h1', text: 'Title' }]);
+    expect(parsePlanMarkdown('#### Deep')).toEqual([{ type: 'h4', text: 'Deep' }]);
+    expect(parsePlanMarkdown('##### Deeper')).toEqual([{ type: 'paragraph', text: '##### Deeper' }]);
+  });
+
+  it('keeps a numbered list together across blank lines, so it does not restart at 1', () => {
+    expect(parsePlanMarkdown('1. one\n\n2. two\n\n\n3. three')).toEqual([
+      { type: 'numbered', start: 1, items: ['one', 'two', 'three'] },
+    ]);
+  });
+
+  it('records the first item\'s number as the list start', () => {
+    expect(parsePlanMarkdown('**Unit**\n\n4. four\n5. five')).toEqual([
+      { type: 'paragraph', text: '**Unit**' },
+      { type: 'numbered', start: 4, items: ['four', 'five'] },
+    ]);
+  });
+
+  it('ends a numbered list at a blank line followed by something else', () => {
+    expect(parsePlanMarkdown('1. one\n\nAfter')).toEqual([
+      { type: 'numbered', start: 1, items: ['one'] },
+      { type: 'paragraph', text: 'After' },
+    ]);
+  });
+
+  it('joins a wrapped continuation line onto its list item', () => {
+    expect(parsePlanMarkdown('1. first half\n   second half\n- a\n  b')).toEqual([
+      { type: 'numbered', start: 1, items: ['first half second half'] },
+      { type: 'bullets', items: ['a b'] },
+    ]);
+  });
+
+  it('accepts "* " bullets without mistaking *italic* lines for them', () => {
+    expect(parsePlanMarkdown('* one\n* two\n\n*Italic line*')).toEqual([
+      { type: 'bullets', items: ['one', 'two'] },
+      { type: 'italic', text: 'Italic line' },
+    ]);
   });
 
   it('keeps unicode and script-like text as plain text', () => {

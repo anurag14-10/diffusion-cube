@@ -51,6 +51,14 @@ export const TOKEN_BUDGETS = {
   frontmatter: 360,
   // A write-up's opening paragraph(s).
   intro: 720,
+  // An overview (G3): the pathway-identity section, before the openings of
+  // the other sections.
+  overviewIdentity: 3_000,
+  // Discovery answers (G1/G2): each pathway's identity section…
+  discoveryIdentity: 900,
+  // …and, for a problem question (G1), each of its lessons that match the
+  // problem.
+  discoveryLesson: 500,
 } as const;
 
 // UC2: how many of the closest pathways also get write-up passages, and how
@@ -58,6 +66,13 @@ export const TOKEN_BUDGETS = {
 // can't crowd out the rest.
 export const BROAD_DEEP_PATHWAYS = 3;
 export const BROAD_UNITS_PER_PATHWAY = 6;
+
+// Discovery answers (G1/G2): how many pathways are described in full, how
+// many more are named by title only ("also documented: …"), and how many of
+// a pathway's matching lessons a problem question (G1) carries.
+export const DISCOVERY_FULL_PATHWAYS = 5;
+export const DISCOVERY_EXTRA_PATHWAYS = 3;
+export const DISCOVERY_LESSONS_PER_PATHWAY = 2;
 
 // ── Hybrid search over a write-up ─────────────────────────────────────────
 // Candidates each half (vector, BM25) contributes before the two rankings are

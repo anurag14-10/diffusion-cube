@@ -9,7 +9,7 @@ import { logError } from '@/lib/errors';
 import { documentChunks } from '@/lib/text-chunks';
 import { estimateTokens } from '@/lib/tokens';
 import { TOKEN_BUDGETS } from '@/lib/retrieval-budgets';
-import { fitsWhole, outlineOf, writeUpGrounding } from '@/lib/write-up-search';
+import { fitsWhole, identitySection, isIdentityHeading, openingOf, outlineOf, writeUpGrounding } from '@/lib/write-up-search';
 import { documentSections } from '@/lib/text-chunks';
 
 // 40 lessons of ~250 tokens under one ## section, the way real pathways
@@ -146,6 +146,43 @@ describe('writeUpGrounding', () => {
       const u = await writeUpGrounding(DOC, { searchText: 'train extension workers batches', vector: async () => null, budget });
       expect(estimateTokens(u.text)).toBeLessThanOrEqual(budget + 50);
     }
+  });
+});
+
+describe('identity section (docs/features/response-groups/)', () => {
+  // Section 1 holds more than the even share an overview gives each section.
+  const BIG_IDENTITY = CONTENT.replace(
+    '### Key facts\n\nOne million callers.',
+    `${'| Population served | Smallholder farmers across Maharashtra |\n'.repeat(60)}\n### Key facts\n\nOne million callers, as of 2026.`
+  );
+
+  it('recognises the identity heading', () => {
+    expect(isIdentityHeading('Section 1 — Pathway identity')).toBe(true);
+    expect(isIdentityHeading('1. Pathway Identity')).toBe(true);
+    expect(isIdentityHeading('Section 3 — Micro-innovations')).toBe(false);
+    expect(isIdentityHeading('Section 10 — Other')).toBe(false);
+  });
+
+  it('identitySection returns Section 1 within its budget, and "" when there is none', () => {
+    expect(identitySection(CONTENT, 500)).toContain('One million callers.');
+    expect(identitySection(CONTENT, 500)).not.toContain('Exotel');
+    expect(estimateTokens(identitySection(BIG_IDENTITY, 200))).toBeLessThanOrEqual(210);
+    expect(identitySection(BIG_IDENTITY, 200)).toMatch(/\[…\]$/);
+    expect(identitySection('# Maha\n\nNo sections here.', 500)).toBe('');
+  });
+
+  it('openingOf returns the opening paragraph', () => {
+    expect(openingOf(CONTENT, 200)).toBe('A phone advisory service for farmers.');
+  });
+
+  it('an overview carries the whole identity section, not just its opening share', async () => {
+    const u = await writeUpGrounding({ ...DOC, content: BIG_IDENTITY }, { searchText: 'x', vector, budget: BUDGET, scope: 'overview' });
+    expect(u.mode).toBe('overview');
+    expect(u.text).toContain('One million callers, as of 2026.');
+    // Document order is kept: the opening, then Section 1, then the rest.
+    expect(u.text.indexOf('A phone advisory service')).toBeLessThan(u.text.indexOf('One million callers'));
+    expect(u.text.indexOf('One million callers')).toBeLessThan(u.text.indexOf('## Section 3'));
+    expect(estimateTokens(u.text)).toBeLessThanOrEqual(BUDGET + 50);
   });
 });
 

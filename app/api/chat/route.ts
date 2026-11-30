@@ -276,13 +276,11 @@ async function handlePOST(req: Request) {
       // contributors' consent.
       const toolkitAssets = await loadPublishedToolkitAssets({ pathwaySlug: pathwayId });
       const grounding = await openPathwayGrounding({ doc, messages: hasQuestion ? apiMessages : [], flow: 'explore' });
-      systemPrompt = libraryPathwaySystemPrompt(grounding.writeUp, toolkitAssets, grounding.stable);
+      systemPrompt = libraryPathwaySystemPrompt(grounding.writeUp, toolkitAssets, grounding.stable, grounding.group);
     } else {
       const { overview, count } = await buildOverview();
-      const grounding = hasQuestion
-        ? (await buildGrounding({ surface: 'explore-overview', messages: apiMessages, flow: 'explore' })).text
-        : '';
-      systemPrompt = libraryOverviewSystemPrompt(overview, count, grounding);
+      const grounding = hasQuestion ? await buildGrounding({ surface: 'explore-overview', messages: apiMessages, flow: 'explore' }) : null;
+      systemPrompt = libraryOverviewSystemPrompt(overview, count, grounding?.text ?? '', grounding?.group ?? null);
     }
     // Mirrors the original backend: an empty history means "just opened a
     // pathway," so the model gets a fixed kickoff turn instead — never shown
@@ -293,7 +291,10 @@ async function handlePOST(req: Request) {
 
     const stream = await anthropic.messages.stream({
       ...GENERATION_SETTINGS,
-      max_tokens: 1536,
+      // Room for a detail answer (about 500 words) or several pathways
+      // described in turn (docs/features/response-groups/) — a ceiling,
+      // not a target.
+      max_tokens: 3072,
       system: systemForMode(mode, systemPrompt),
       messages: messagesForMode(mode, apiMessages),
     });
@@ -389,7 +390,8 @@ async function handlePOST(req: Request) {
       grid ?? EMPTY_GRID,
       meta ?? {},
       resourcesContent,
-      toolkitAssets
+      toolkitAssets,
+      grounding?.group ?? null
     );
   }
 

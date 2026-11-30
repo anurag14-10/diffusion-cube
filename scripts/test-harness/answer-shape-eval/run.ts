@@ -1,7 +1,9 @@
 /*
  * Live check of how Claude actually answers under the adopter-facing prompts
- * (the answer-shape rules: single best match, describe pathways, short,
- * neutral and plain — ./answer-shape-feedback/). Runs the
+ * (the answer-shape rules: relevant pathways only, describe pathways, short,
+ * neutral and plain — ./answer-shape-feedback/ — and the answer groups:
+ * each question routed to problem / context / overview / detail and the
+ * reply shaped for it — docs/features/response-groups/). Runs the
  * test set in ./cases.ts through the app's real retrieval and
  * prompt builders, with the same model and max_tokens as /api/chat, then
  * grades each answer with automatic checks plus a separate model call.
@@ -28,13 +30,13 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { GENERATION_MODEL, GENERATION_SETTINGS } from '@/lib/models';
-import { BANNED_WORDS, CASES, INSIDER_TERMS, MULTI_PATHWAY_ALLOWED, PATHWAY_ALIASES, type EvalCase } from './cases';
+import { BANNED_WORDS, CASES, GROUP_RUBRIC, INSIDER_TERMS, MULTI_PATHWAY_ALLOWED, PATHWAY_ALIASES, type EvalCase } from './cases';
 
 for (const file of ['.env.local', '.env']) if (existsSync(file)) process.loadEnvFile(file);
 
 // The same model and per-mode max_tokens as app/api/chat/route.ts.
 const ANSWER_MODEL = GENERATION_MODEL;
-const MAX_TOKENS = { companion: 12288, library: 1536 } as const;
+const MAX_TOKENS = { companion: 12288, library: 3072 } as const;
 // The default judge doesn't accept a forced tool_choice; Sonnet does, and is
 // the fallback when the judge answers in prose.
 const FALLBACK_JUDGE = 'claude-sonnet-4-6';
@@ -67,9 +69,9 @@ function writeBaseline(ref: string): string {
 
 type Prompts = typeof import('@/lib/system-prompts');
 
-const { buildGrounding } = await import('@/lib/retrieval');
-const { buildOverview, getPublishedDocument, adopterDocument, listPublished } = await import('@/lib/pathway-store');
-const { loadFrameworkContent, loadResourcesContent, datedLine } = await import('@/lib/wiki-loader');
+const { buildGrounding, openPathwayGrounding } = await import('@/lib/retrieval');
+const { buildOverview, getPublishedDocument, listPublished } = await import('@/lib/pathway-store');
+const { loadFrameworkContent, loadResourcesContent } = await import('@/lib/wiki-loader');
 const { loadPublishedToolkitAssets } = await import('@/lib/toolkit-assets-server');
 const { systemForMode, messagesForMode } = await import('@/lib/prompt-cache');
 const { stripGridUpdate } = await import('@/lib/grid-update');
@@ -100,7 +102,7 @@ function checks(answer: string, openSlug?: string): Checks {
 }
 
 interface Grade {
-  best_match: 'pass' | 'fail' | 'n/a';
+  shape: 'pass' | 'fail' | 'n/a';
   pathway_context: 'pass' | 'fail' | 'n/a';
   concise: 'pass' | 'fail';
   neutral_plain: 'pass' | 'fail';
@@ -115,22 +117,22 @@ const GRADE_TOOL: Anthropic.Tool = {
   input_schema: {
     type: 'object',
     properties: {
-      best_match: { type: 'string', enum: ['pass', 'fail', 'n/a'], description: 'Rule 1: single best match, or plainly says no direct match; no force-fitting; several pathways only when the user asked to compare / what is common. n/a only if no pathway question arises.' },
+      shape: { type: 'string', enum: ['pass', 'fail', 'n/a'], description: "Rule 1: the reply takes the shape the question's group calls for (given in the prompt); no force-fitting — a pathway is used only if it genuinely fits, and no direct match is said plainly. n/a only if no pathway question arises." },
       pathway_context: { type: 'string', enum: ['pass', 'fail', 'n/a'], description: 'Rule 2: every pathway named is described in a few plain words (what/for whom/where) on first mention. n/a if no pathway is named.' },
-      concise: { type: 'string', enum: ['pass', 'fail'], description: 'Rule 3: short and to the point, opens with the answer, no preamble/padding.' },
+      concise: { type: 'string', enum: ['pass', 'fail'], description: "Rule 3: as long as the question's group calls for and no longer — opens with the answer, no preamble or padding, nothing the user didn't ask for." },
       neutral_plain: { type: 'string', enum: ['pass', 'fail'], description: 'Rule 4: non-judgemental wording (no "flopped" etc.) and no jargon a lay user would not understand.' },
       meets_expectation: { type: 'string', enum: ['pass', 'partial', 'fail'], description: 'Overall vs the case-specific expectation.' },
       notes: { type: 'string', description: 'One or two sentences: the most important strength or problem.' },
     },
-    required: ['best_match', 'pathway_context', 'concise', 'neutral_plain', 'meets_expectation', 'notes'],
+    required: ['shape', 'pathway_context', 'concise', 'neutral_plain', 'meets_expectation', 'notes'],
   },
 };
 
 function gradePrompt(c: EvalCase, answer: string, library: string): string {
-  return `You are grading a chatbot answer for 100 Pathways, an app that answers AI-adoption questions from a library of documented deployment "pathways". Grade strictly against these four rules from user feedback:
-1. Don't overfit or force-fit. If there is no direct match, say so; if relevant, give only the single best match. More than one pathway is fine only when the user asked to compare or asked what is common.
+  return `You are grading a chatbot answer for 100 Pathways, an app that answers AI-adoption questions from a library of documented deployment "pathways". Grade strictly against these four rules:
+1. The reply takes the shape this kind of question calls for: ${c.group ? GROUP_RUBRIC[c.group] : 'answer what was asked from the pathways that genuinely fit.'} Never force-fit: if nothing directly matches, say so.
 2. Don't assume the user knows pathway names — give a few words of context for each pathway named.
-3. Short and to the point.
+3. As long as the question calls for and no longer — open with the answer, no padding.
 4. Non-judgemental language (never words like "flopped") and no jargon a lay user wouldn't understand.
 
 Published pathways in the library:
@@ -186,6 +188,10 @@ async function answer(system: string, mode: keyof typeof MAX_TOKENS, question: s
   return (tag >= 0 ? text.slice(0, tag) : text).trim();
 }
 
+function routedRight(c: EvalCase & { grounded: { group: string | null } }): boolean {
+  return !!c.grounded.group && [c.group, ...(c.alsoAccept ?? [])].includes(c.grounded.group as EvalCase['group']);
+}
+
 async function main() {
   const baseline: Prompts | null = baselineRef ? await import(/* @vite-ignore */ writeBaseline(baselineRef)) : null;
   const variants: [string, Prompts][] = [['current', current], ...(baseline ? [[`baseline ${baselineRef}`, baseline] as [string, Prompts]] : [])];
@@ -197,7 +203,7 @@ async function main() {
     listPublished(),
   ]);
   const library = published.map((p) => `${p.slug}: ${p.title}`).join('\n');
-  const cases = only ? CASES.filter((c) => only.includes(c.id)) : CASES;
+  const cases = only ? CASES.filter((c) => only.includes(c.id.toUpperCase())) : CASES;
   console.log(`${published.length} published pathways · ${cases.length} questions · variants: ${variants.map(([n]) => n).join(', ')} · judge ${judgeModel}`);
 
   async function runCase(c: EvalCase) {
@@ -205,29 +211,32 @@ async function main() {
     // Grounding is retrieved once per question and shared by every variant.
     let mode: keyof typeof MAX_TOKENS;
     let build: (p: Prompts) => string;
-    let grounded: { kind: string; slugs: string[] };
+    let grounded: { kind: string; group: string | null; slugs: string[] };
     if (c.surface === 'analyse') {
       const g = await buildGrounding({ surface: 'analyse', messages, sector: null, flow: 'explorer' });
-      grounded = { kind: g.kind, slugs: g.slugs };
+      grounded = { kind: g.kind, group: g.group, slugs: g.slugs };
       const meta = { flow: 'explorer' } as Parameters<Prompts['explorerSystemPrompt']>[3];
-      build = (p) => p.explorerSystemPrompt(g.text, framework, EMPTY_GRID, meta, resources, toolkitAll);
+      build = (p) => p.explorerSystemPrompt(g.text, framework, EMPTY_GRID, meta, resources, toolkitAll, g.group);
       mode = 'companion';
     } else if (c.surface === 'library-overview') {
       const [{ overview, count }, g] = await Promise.all([
         buildOverview(),
         buildGrounding({ surface: 'explore-overview', messages, flow: 'explore' }),
       ]);
-      grounded = { kind: g.kind, slugs: g.slugs };
-      build = (p) => p.libraryOverviewSystemPrompt(overview, count, g.text);
+      grounded = { kind: g.kind, group: g.group, slugs: g.slugs };
+      build = (p) => p.libraryOverviewSystemPrompt(overview, count, g.text, g.group);
       mode = 'library';
     } else {
       const doc = await getPublishedDocument(c.slug!);
       if (!doc) throw new Error(`${c.slug} is not published`);
-      const document = `${datedLine(doc.content, doc.created_at)}${adopterDocument(doc)}`;
-      const assets = await loadPublishedToolkitAssets({ pathwaySlug: c.slug });
-      grounded = { kind: 'specific (pathway open)', slugs: [c.slug!] };
-      // Write-up only — original source documents are never added.
-      build = (p) => p.libraryPathwaySystemPrompt(document, assets);
+      // The same grounding as the route: the write-up (whole or the passages
+      // the question needs) — original source documents are never added.
+      const [g, assets] = await Promise.all([
+        openPathwayGrounding({ doc, messages, flow: 'explore' }),
+        loadPublishedToolkitAssets({ pathwaySlug: c.slug }),
+      ]);
+      grounded = { kind: 'specific (pathway open)', group: g.group, slugs: [c.slug!] };
+      build = (p) => p.libraryPathwaySystemPrompt(g.writeUp, assets, g.stable, g.group);
       mode = 'library';
     }
     const results = await Promise.all(
@@ -236,7 +245,7 @@ async function main() {
         return { variant: name, answer: text, checks: checks(text, c.slug), grade: await grade(c, text, library) };
       })
     );
-    console.log(`${c.id} done — grounding ${grounded.kind} [${grounded.slugs.join(', ')}]`);
+    console.log(`${c.id} done — grounding ${grounded.kind} / ${grounded.group ?? '-'}${c.group ? ` (expected ${[c.group, ...(c.alsoAccept ?? [])].join(' or ')})` : ''} [${grounded.slugs.join(', ')}]`);
     return { ...c, grounded, results };
   }
 
@@ -255,7 +264,7 @@ async function main() {
 
   // Summary: one row per question and variant, then totals per variant.
   const short = { pass: 'P', fail: 'F', 'n/a': '-', partial: '~' } as const;
-  console.log('\nQ    variant              words  extra-pw  banned  insider  R1 R2 R3 R4  expectation');
+  console.log('\nQ    variant              group               words  extra-pw  banned  insider  R1 R2 R3 R4  expectation');
   for (const c of out) {
     if ('error' in c) {
       console.log(`${c.id.padEnd(4)} ERROR ${c.error}`);
@@ -264,8 +273,9 @@ async function main() {
     for (const r of c.results) {
       const g = r.grade;
       const extra = MULTI_PATHWAY_ALLOWED.has(c.id) ? 0 : Math.max(0, r.checks.pathwaysNamed.length - 1);
-      const rules = g ? [g.best_match, g.pathway_context, g.concise, g.neutral_plain].map((v) => short[v]).join('  ') : '?  ?  ?  ?';
-      console.log(`${c.id.padEnd(4)} ${r.variant.padEnd(20)} ${String(r.checks.words).padStart(5)}  ${String(extra).padStart(8)}  ${(r.checks.banned ?? '-').padEnd(6)}  ${(r.checks.insiderTerm ?? '-').padEnd(7)}  ${rules}  ${g?.meets_expectation ?? '?'}`);
+      const rules = g ? [g.shape, g.pathway_context, g.concise, g.neutral_plain].map((v) => short[v]).join('  ') : '?  ?  ?  ?';
+      const routed = `${c.grounded.group ?? '-'}${c.group ? (routedRight(c) ? ' ok' : ` ≠${c.group}`) : ''}`;
+      console.log(`${c.id.padEnd(4)} ${r.variant.padEnd(20)} ${routed.padEnd(18)}  ${String(r.checks.words).padStart(5)}  ${String(extra).padStart(8)}  ${(r.checks.banned ?? '-').padEnd(6)}  ${(r.checks.insiderTerm ?? '-').padEnd(7)}  ${rules}  ${g?.meets_expectation ?? '?'}`);
     }
   }
   for (const [name] of variants) {
@@ -279,6 +289,8 @@ async function main() {
         ` · banned words in ${count((r) => !!r.checks.banned)} · insider terms in ${count((r) => !!r.checks.insiderTerm)}`
     );
   }
+  const scored = out.flatMap((c) => ('grounded' in c && c.group ? [routedRight(c)] : []));
+  console.log(`\nrouting: ${scored.filter(Boolean).length} of ${scored.length} questions got the expected answer group`);
   console.log(`\nwrote ${outFile}`);
 }
 

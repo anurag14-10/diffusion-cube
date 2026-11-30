@@ -137,12 +137,19 @@ export async function loadPublishedToolkitAssets(
   if (filter.ids) query = query.in('unit_internal_id', filter.ids);
   if (filter.pathwaySlug) query = query.eq('pathways.slug', filter.pathwaySlug);
 
-  const { data, error } = await query;
-  if (error) {
-    console.error('[toolkit-assets] load published failed:', error);
+  // An asset is only offered while its pathway is in the published library:
+  // an asset can be published on a pathway that never was (or was since
+  // unpublished), and the model would otherwise present that pathway as a
+  // documented one. Fails closed — no list of published pathways, no assets.
+  const [{ data, error }, library] = await Promise.all([query, admin.from('published_pathways').select('slug')]);
+  if (error || library.error) {
+    console.error('[toolkit-assets] load published failed:', error ?? library.error);
     return [];
   }
-  return ((data ?? []) as unknown as RowWithPathway[]).map(toPublished);
+  const published = new Set(((library.data ?? []) as { slug: string }[]).map((p) => p.slug));
+  return ((data ?? []) as unknown as RowWithPathway[])
+    .filter((row) => !!row.pathways && published.has(row.pathways.slug))
+    .map(toPublished);
 }
 
 // Every consented asset on a pathway, published or not — what assemble lists

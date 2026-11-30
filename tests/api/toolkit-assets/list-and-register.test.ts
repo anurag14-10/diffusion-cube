@@ -19,7 +19,7 @@ let admin: SupabaseMock;
 let session: SupabaseMock;
 
 function useAdmin(units: MockResponse = {}) {
-  admin = createSupabaseMock({ tables: { contribution_units: units } });
+  admin = createSupabaseMock({ tables: { contribution_units: units, published_pathways: { data: [{ slug: 'farmer-bot' }] } } });
   vi.mocked(createAdminClient).mockReturnValue(admin.client);
 }
 

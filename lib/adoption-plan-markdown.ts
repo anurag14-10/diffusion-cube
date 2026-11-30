@@ -1,14 +1,18 @@
-// A small, purpose-built parser for the Adoption Journey Plan's markdown
-// subset (##/### headings, *italic* lines, **bold** runs, bullet and
-// numbered lists) — shared by the on-screen renderer and the PDF export so
-// both stay in sync with a single parse.
+// A small, purpose-built parser for the markdown subset the PDF export
+// draws (#–#### headings, *italic* lines, **bold** runs, bullet and numbered
+// lists, pipe tables) — pathway documents, Analysis Documents and Executive
+// Summaries all go through it.
 
 export type PlanBlock =
+  | { type: 'h1'; text: string }
   | { type: 'h2'; text: string }
   | { type: 'h3'; text: string }
+  | { type: 'h4'; text: string }
   | { type: 'italic'; text: string }
   | { type: 'bullets'; items: string[] }
-  | { type: 'numbered'; items: string[] }
+  // `start` is the first item's own number; later items count on from it,
+  // as in CommonMark (so "1. / 1. / 1." still prints 1, 2, 3).
+  | { type: 'numbered'; start: number; items: string[] }
   | { type: 'paragraph'; text: string }
   | { type: 'table'; headers: string[]; rows: string[][] };
 
@@ -20,17 +24,22 @@ function isTableSeparator(line: string): boolean {
   return /^\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)+\|?$/.test(line);
 }
 
+function isTableStart(lines: string[], i: number): boolean {
+  return isTableRow(lines[i].trim()) && i + 1 < lines.length && isTableSeparator(lines[i + 1].trim());
+}
+
 function splitTableRow(line: string): string[] {
   return line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
 }
 
+const BULLET_RE = /^([-*●])\s+/;
+const NUMBERED_RE = /^(\d+)[.)]\s+(.*)/;
+
 function isBlockStart(line: string): boolean {
   return (
-    line.startsWith('## ') ||
-    line.startsWith('### ') ||
-    line.startsWith('- ') ||
-    line.startsWith('● ') ||
-    /^\d+\.\s/.test(line) ||
+    /^#{1,4}\s/.test(line) ||
+    BULLET_RE.test(line) ||
+    NUMBERED_RE.test(line) ||
     (line.startsWith('*') && line.endsWith('*') && !line.startsWith('**')) ||
     /^([-*_])\1{2,}$/.test(line) ||
     isTableRow(line)
@@ -55,6 +64,11 @@ export function parsePlanMarkdown(markdown: string): PlanBlock[] {
       continue;
     }
 
+    if (line.startsWith('#### ')) {
+      blocks.push({ type: 'h4', text: line.slice(5).trim() });
+      i++;
+      continue;
+    }
     if (line.startsWith('### ')) {
       blocks.push({ type: 'h3', text: line.slice(4).trim() });
       i++;
@@ -65,17 +79,21 @@ export function parsePlanMarkdown(markdown: string): PlanBlock[] {
       i++;
       continue;
     }
-    if (line.startsWith('*') && line.endsWith('*') && !line.startsWith('**')) {
-      blocks.push({ type: 'italic', text: line.slice(1, -1).trim() });
+    if (line.startsWith('# ')) {
+      blocks.push({ type: 'h1', text: line.slice(2).trim() });
       i++;
       continue;
     }
-    if (line.startsWith('- ') || line.startsWith('● ')) {
+    if (BULLET_RE.test(line)) {
       const items: string[] = [];
       while (i < lines.length) {
         const l = lines[i].trim();
-        if (l.startsWith('- ') || l.startsWith('● ')) {
-          items.push(l.slice(2).trim());
+        if (BULLET_RE.test(l)) {
+          items.push(l.replace(BULLET_RE, '').trim());
+          i++;
+        } else if (l && !isBlockStart(l) && !isTableStart(lines, i)) {
+          // A wrapped continuation line belongs to the item above it.
+          items[items.length - 1] += ` ${l}`;
           i++;
         } else {
           break;
@@ -84,19 +102,35 @@ export function parsePlanMarkdown(markdown: string): PlanBlock[] {
       blocks.push({ type: 'bullets', items });
       continue;
     }
-    if (/^\d+\.\s/.test(line)) {
+    if (line.startsWith('*') && line.endsWith('*') && !line.startsWith('**')) {
+      blocks.push({ type: 'italic', text: line.slice(1, -1).trim() });
+      i++;
+      continue;
+    }
+    if (NUMBERED_RE.test(line)) {
+      const start = Number(line.match(NUMBERED_RE)![1]);
       const items: string[] = [];
       while (i < lines.length) {
         const l = lines[i].trim();
-        const m = l.match(/^\d+\.\s+(.*)/);
+        const m = l.match(NUMBERED_RE);
         if (m) {
-          items.push(m[1].trim());
+          items.push(m[2].trim());
           i++;
+        } else if (l && !isBlockStart(l) && !isTableStart(lines, i)) {
+          items[items.length - 1] += ` ${l}`;
+          i++;
+        } else if (!l) {
+          // Items separated by blank lines are still one list — otherwise
+          // every item would restart at 1.
+          let j = i;
+          while (j < lines.length && !lines[j].trim()) j++;
+          if (j < lines.length && NUMBERED_RE.test(lines[j].trim())) i = j;
+          else break;
         } else {
           break;
         }
       }
-      blocks.push({ type: 'numbered', items });
+      blocks.push({ type: 'numbered', start, items });
       continue;
     }
 

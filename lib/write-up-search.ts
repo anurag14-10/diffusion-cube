@@ -231,20 +231,61 @@ const PASSAGES_NOTE =
 const OVERVIEW_NOTE =
   '_Below is the opening of each part of this write-up — an overview, not the whole write-up. The outline above lists everything it covers; offer to go deeper into any part._';
 
-// The opening of every section, an even share of the budget each.
+// Section 1 of every write-up ("## Section 1 — Pathway identity"): the
+// problem, who it serves, where, the stage reached, and scale and outcomes
+// with their dates — what an overview (G3) and a discovery answer (G1/G2)
+// are built from.
+const IDENTITY_HEADING = /pathway identity|^section\s*1\b/i;
+
+export function isIdentityHeading(heading: string): boolean {
+  return IDENTITY_HEADING.test(heading);
+}
+
+// A write-up's identity section, cut to `budget` tokens ('' when it has
+// none — older or hand-written write-ups).
+export function identitySection(content: string, budget: number): string {
+  const s = documentSections(content).find((x) => x.heading && isIdentityHeading(x.heading));
+  if (!s) return '';
+  const body = truncateToTokens(s.text, budget);
+  return body ? `${tidy(body)}${body.length < s.text.length ? '\n\n[…]' : ''}` : '';
+}
+
+// A write-up's opening paragraph(s), cut to `budget` tokens.
+export function openingOf(content: string, budget: number): string {
+  const first = documentSections(content)[0];
+  return first ? tidy(truncateToTokens(first.text, budget)) : '';
+}
+
+// The opening of every section, an even share of the budget each — except
+// the identity section, which goes in as far as TOKEN_BUDGETS.overviewIdentity
+// first, since it carries what an overview is about (problem, users, place,
+// status, scale and outcomes).
 function overview(sections: DocSection[], budget: number, header: string): WriteUp {
   const filled = sections.filter((s) => s.text);
   const room = Math.max(0, budget - estimateTokens(header) - estimateTokens(OVERVIEW_NOTE));
-  const share = Math.min(1_000, Math.max(150, Math.floor(room / Math.max(1, filled.length))));
+  const bodies = new Map<number, string>();
   let used = 0;
-  const parts: string[] = [];
-  for (const s of filled) {
-    if (used >= room) break;
-    const opening = truncateToTokens(s.text, Math.min(share, room - used));
-    if (!opening) continue;
-    used += estimateTokens(opening);
-    parts.push(`## ${s.heading || 'Opening'}\n\n${tidy(opening)}${opening.length < s.text.length ? '\n\n[…]' : ''}`);
+  const identity = filled.findIndex((s) => s.heading && isIdentityHeading(s.heading));
+  if (identity >= 0) {
+    const body = truncateToTokens(filled[identity].text, Math.min(TOKEN_BUDGETS.overviewIdentity, room));
+    if (body) {
+      bodies.set(identity, body);
+      used += estimateTokens(body);
+    }
   }
+  const others = filled.length - (bodies.size ? 1 : 0);
+  const share = Math.min(1_000, Math.max(150, Math.floor((room - used) / Math.max(1, others))));
+  filled.forEach((s, i) => {
+    if (bodies.has(i) || used >= room) return;
+    const opening = truncateToTokens(s.text, Math.min(share, room - used));
+    if (!opening) return;
+    used += estimateTokens(opening);
+    bodies.set(i, opening);
+  });
+  const parts = filled.flatMap((s, i) => {
+    const body = bodies.get(i);
+    return body ? [`## ${s.heading || 'Opening'}\n\n${tidy(body)}${body.length < s.text.length ? '\n\n[…]' : ''}`] : [];
+  });
   const text = [header, OVERVIEW_NOTE, ...parts].join('\n\n');
   return { text, mode: 'overview', tokens: estimateTokens(text), top: [] };
 }

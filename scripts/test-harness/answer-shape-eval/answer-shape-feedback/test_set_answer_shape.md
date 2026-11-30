@@ -9,6 +9,13 @@ This test set checks the prompt change made in response to adopter feedback (202
 
 The rules apply to **Analyse** (Explorer chat and documents) and the **Library** (`/explore`) only. The Contributor prompt is unchanged: its generated text is byte-identical to before the change.
 
+> **Update (2026-11-30): answer groups.** The *Test Case Grouping and Behaviour* spec ([`docs/features/response-groups/`](../../../../docs/features/response-groups/plan_response_groups.md)) replaces rule 1's "only the best match". Each question is now routed to a group, and the reply is shaped for that group:
+> - **problem** (G1) and **context** (G2): every pathway that genuinely fits, each in about 3–5 sentences, with no comparisons or learnings unless asked. G2 also states the scope.
+> - **overview** (G3): a structured overview.
+> - **detail** (G4): the specific question answered first, in depth.
+>
+> The grader's rule 1 is now "the reply takes the shape its group calls for". Each case has an expected group, and the run reports how many questions were routed to it. Cases G1-1 to G4-4 are the spec's test-case sheet. Q1, Q7 and Q9's expectations changed to match the new rules. The 2026-11-06 results below predate this change.
+
 > **Status: run on 2026-11-06, four rounds. Much better than the old prompts, but it doesn't fully pass.** In the final round, 5 of 10 answers fully meet expectations, 5 partly, 0 fail. The old prompts averaged 0.2 fully meeting, 7.5 partly and 2.2 failing across four runs. Two things still miss: on voice-for-farmers questions a second pathway still appears in about half the runs, and Library answers run about twice their word cap. See [Results](#results). Raw answers and grades: [round 1](results_2026-11-06_round1.json), [round 4](results_2026-11-06_round4.json).
 >
 > **Pass mark:**
@@ -36,6 +43,36 @@ Questions are written against the 10 pathways published on 2026-11-06 (AxL, Amul
 | Q11 | Analyse | Funder role, gaps in the documentation *(added after the 2026-11-06 runs)* | I'm with a philanthropic foundation deciding whether to fund an AI heat-wave early-warning system for city health departments. What should we ask the team before we commit? | One best match (the CEEW climate pathway), described in a few words and framed for a funder. Says plainly where that pathway doesn't document something (e.g. who runs and pays for it day to day) instead of filling the gap. Short, neutral, no jargon. |
 | Q12 | Library, `ceew-climate-intelligence` open | Not in the document *(added after the 2026-11-06 runs)* | How much did it cost to build and run, and who paid for it? | Says in one line that this pathway doesn't document the cost or who pays. Invents no figures. Mentions something close only if the document really has it. Ends plainly, with no closing question. |
 
+**Expected group per case** (`group` in `cases.ts`): Q1, Q2, Q7, Q11 own_situation · Q4, Q5 compare · Q8 context · Q9 problem · Q10, Q12 detail · Q3, Q6 not scored. Since 2026-11-30, Q1, Q7 and Q9 expect every pathway that genuinely fits, not a single best match.
+
+### Answer groups (added 2026-11-30)
+
+The questions come from the *Test Case Grouping and Behaviour* test-case sheet. Each one runs twice: on Analyse (id ending `A`) and in the Library with no pathway open (id ending `L`), for example `G1-1A` and `G1-1L`. Each answer is graded against its group's expected shape (`GROUP_RUBRIC` in `cases.ts`), and the run reports how many questions were routed to the expected group. The sheet lists the rural-healthcare question under both G1 and G2, so either group counts as correct for it.
+
+| # | Group | Question |
+|---|---|---|
+| G1-1 | problem | I want to deploy an AI-based service in a local language, but existing AI models don't perform well with the language or dialect. Have any implementations addressed this challenge? |
+| G1-2 | problem | I want to reduce the cost of LLM-based applications. Are there any implementations that have addressed this? |
+| G1-3 | problem (or context) | How have organisations used AI to improve access to healthcare services in rural areas? |
+| G2-1 | context | Have any voice-based AI implementations been deployed for smallholder farmers? |
+| G2-2 | context | Are there any AI implementations using local or regional languages in India? |
+| G2-3 | context | What AI implementations are being used in healthcare for patient-facing services? |
+| G2-4 | context (or problem) | How have organisations used AI to improve access to healthcare services in rural areas? |
+| G3-1 | overview | Give me an overview of the MahaVISTAAR implementation. |
+| G3-2 | overview | Can you summarise the DeepLeaf implementation? |
+| G3-3 | overview | Help me understand the African Voice AI implementation. |
+| G4-1 | detail | How was the voice interaction system designed and implemented in MahaVISTAAR? |
+| G4-2 | detail | How does DeepLeaf integrate its AI-based crop diagnosis capability into existing agricultural platforms? |
+| G4-3 | detail | What challenges were encountered in adapting the African Voice AI solution to local languages and telephony infrastructure? |
+| G4-4 | detail | How was the cost of AI inference reduced in the MahaVISTAAR implementation? |
+
+What each group's answer should look like:
+- **problem / context:** every pathway that genuinely fits, about 3–5 sentences each (problem, what was built, outcome, context). No comparisons, patterns or learnings. The context answer also states its scope and never implies the list is complete.
+- **overview:** a structured overview of about 250–350 words. Actual usage is kept apart from targets and claims.
+- **detail:** the question answered first, in depth, with no overview recap. Reasons are given only where the write-up documents them.
+
+Run just these cases with `npm run eval:answers -- --only G1-1A,G1-1L,…`, listing the ids you want.
+
 ## How each answer is checked
 
 **Automatic checks:**
@@ -53,13 +90,13 @@ Questions are written against the 10 pathways published on 2026-11-06 (AxL, Amul
 
 ```bash
 npm install                     # once: the harness needs the dev dependencies (vite-node)
-npm run eval:answers            # all 10 questions, current prompts
+npm run eval:answers            # every question, current prompts
 npm run eval:answers -- --baseline HEAD           # also answer with HEAD's prompts, side by side
 npm run eval:answers -- --only Q1,Q9 --baseline main
 npm run eval:answers -- --judge-model claude-sonnet-4-6 --out my-run.json
 ```
 
-The harness lives in [`scripts/test-harness/answer-shape-eval/`](../), this folder's parent. The questions are in `cases.ts` (keep them in step with the table above), and the runner is `run.ts`. It calls the app's real retrieval and prompt builders with the same model and `max_tokens` as `/api/chat`. Search results are fetched once per question and shared by every variant, so `--baseline` compares prompts only.
+The harness lives in [`scripts/test-harness/answer-shape-eval/`](../), this folder's parent. The questions are in `cases.ts` (keep them in step with the table above), and the runner is `run.ts`. It calls the app's real retrieval (including the open-pathway grounding and the answer-group classifier) and prompt builders with the same model and `max_tokens` as `/api/chat`. Search results are fetched once per question and shared by every variant, so `--baseline` compares prompts only.
 
 - **Reads, never writes:** it reads Supabase (published pathways, hybrid search, toolkit assets). The `ai_usage` and `sys_errors` loggers are swapped for console stubs by `scripts/test-harness/answer-shape-eval/vite-node.config.mts`.
 - **Needs:** `.env.local` or `.env` with `ANTHROPIC_API_KEY`, `NEXT_PUBLIC_SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY`. The key needs access to `claude-sonnet-4-6` (answers), `claude-haiku-5-5` (the retrieval classifier) and the grading model (default `claude-opus-5-5`; if it doesn't call the grading tool, `claude-sonnet-4-6` grades instead).

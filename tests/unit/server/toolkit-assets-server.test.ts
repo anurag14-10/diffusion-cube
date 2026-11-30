@@ -151,6 +151,7 @@ describe('loadPublishedToolkitAssets', () => {
 
   it('maps file and link rows to the public shape (no storage path or link URL)', async () => {
     useAdmin({
+      published_pathways: { data: [{ slug: 'blue-dots' }, { slug: 'maha' }] },
       contribution_units: {
         data: [
           { ...row(), pathways: { slug: 'blue-dots', title: 'Blue Dots' } },
@@ -166,7 +167,7 @@ describe('loadPublishedToolkitAssets', () => {
               size_bytes: 99,
               link_url: 'https://www.github.com/org/repo',
             }),
-            pathways: null,
+            pathways: { slug: 'maha', title: 'Maha' },
           },
         ],
       },
@@ -195,12 +196,34 @@ describe('loadPublishedToolkitAssets', () => {
         fileName: null,
         sizeBytes: null,
         linkDomain: 'github.com',
-        pathwaySlug: '',
-        pathwayTitle: '',
+        pathwaySlug: 'maha',
+        pathwayTitle: 'Maha',
         publishedAt: '2026-10-01T00:00:00Z',
       },
     ]);
     expect(JSON.stringify(assets)).not.toContain('pw-1/x/checklist.pdf');
+  });
+
+  it('drops assets whose pathway is not in the published library (never published, unpublished, or no pathway)', async () => {
+    useAdmin({
+      published_pathways: { data: [{ slug: 'blue-dots' }] },
+      contribution_units: {
+        data: [
+          { ...row(), pathways: { slug: 'blue-dots', title: 'Blue Dots' } },
+          { ...row({ unit_internal_id: ID_B }), pathways: { slug: 'sahayak-for-health', title: 'Sahayak for Health' } },
+          { ...row({ unit_internal_id: 'asset-3' }), pathways: null },
+        ],
+      },
+    });
+    expect((await loadPublishedToolkitAssets()).map((a) => a.id)).toEqual([ID_A]);
+  });
+
+  it('returns [] (fails closed) when the published library cannot be read', async () => {
+    useAdmin({
+      published_pathways: { error: { message: 'down' } },
+      contribution_units: { data: [{ ...row(), pathways: { slug: 'blue-dots', title: 'Blue Dots' } }] },
+    });
+    expect(await loadPublishedToolkitAssets()).toEqual([]);
   });
 
   it('returns [] when the query errors', async () => {
