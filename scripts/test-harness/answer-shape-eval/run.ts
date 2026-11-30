@@ -20,20 +20,21 @@
  * scripts/test-harness/answer-shape-eval/results/ (gitignored) unless --out is given.
  *
  * Reads .env.local or .env (or the environment): ANTHROPIC_API_KEY (with
- * access to claude-sonnet-4-6, claude-haiku-5-5 and the judge model),
+ * access to claude-sonnet-5-5, claude-sonnet-4-6, claude-haiku-5-5 and the judge model),
  * NEXT_PUBLIC_SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY.
  */
 import Anthropic from '@anthropic-ai/sdk';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { GENERATION_MODEL, GENERATION_SETTINGS } from '@/lib/models';
 import { BANNED_WORDS, CASES, INSIDER_TERMS, MULTI_PATHWAY_ALLOWED, PATHWAY_ALIASES, type EvalCase } from './cases';
 
 for (const file of ['.env.local', '.env']) if (existsSync(file)) process.loadEnvFile(file);
 
 // The same model and per-mode max_tokens as app/api/chat/route.ts.
-const ANSWER_MODEL = 'claude-sonnet-4-6';
-const MAX_TOKENS = { companion: 8192, library: 1024 } as const;
+const ANSWER_MODEL = GENERATION_MODEL;
+const MAX_TOKENS = { companion: 12288, library: 1536 } as const;
 // The default judge doesn't accept a forced tool_choice; Sonnet does, and is
 // the fallback when the judge answers in prose.
 const FALLBACK_JUDGE = 'claude-sonnet-4-6';
@@ -66,7 +67,7 @@ function writeBaseline(ref: string): string {
 
 type Prompts = typeof import('@/lib/system-prompts');
 
-const { buildGrounding, pathwayPassages } = await import('@/lib/retrieval');
+const { buildGrounding } = await import('@/lib/retrieval');
 const { buildOverview, getPublishedDocument, adopterDocument, listPublished } = await import('@/lib/pathway-store');
 const { loadFrameworkContent, loadResourcesContent, datedLine } = await import('@/lib/wiki-loader');
 const { loadPublishedToolkitAssets } = await import('@/lib/toolkit-assets-server');
@@ -173,7 +174,7 @@ async function grade(c: EvalCase, answer: string, library: string): Promise<Grad
 
 async function answer(system: string, mode: keyof typeof MAX_TOKENS, question: string): Promise<string> {
   const res = await anthropic.messages.create({
-    model: ANSWER_MODEL,
+    ...GENERATION_SETTINGS,
     max_tokens: MAX_TOKENS[mode],
     system: systemForMode(mode === 'companion' ? 'companion' : 'library', system),
     messages: messagesForMode(mode === 'companion' ? 'companion' : 'library', [{ role: 'user', content: question }]),
@@ -223,12 +224,10 @@ async function main() {
       const doc = await getPublishedDocument(c.slug!);
       if (!doc) throw new Error(`${c.slug} is not published`);
       const document = `${datedLine(doc.content, doc.created_at)}${adopterDocument(doc)}`;
-      const [assets, passages] = await Promise.all([
-        loadPublishedToolkitAssets({ pathwaySlug: c.slug }),
-        pathwayPassages(c.slug!, c.question),
-      ]);
+      const assets = await loadPublishedToolkitAssets({ pathwaySlug: c.slug });
       grounded = { kind: 'specific (pathway open)', slugs: [c.slug!] };
-      build = (p) => p.libraryPathwaySystemPrompt(document, assets, passages);
+      // Write-up only — original source documents are never added.
+      build = (p) => p.libraryPathwaySystemPrompt(document, assets);
       mode = 'library';
     }
     const results = await Promise.all(

@@ -1,11 +1,12 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { embedTexts, toPgVector } from '@/lib/embeddings';
-import { adopterDocument, getPublishedDocuments, listPublished, publicSourceTexts, type PublishedCard, type SourceText } from '@/lib/pathway-store';
-import { chunkText, keywordScore, keywordsOf } from '@/lib/text-chunks';
+import { getPublishedDocuments, listPublished, type PublishedCard } from '@/lib/pathway-store';
+import { estimateTokens, truncateToTokens } from '@/lib/tokens';
+import { BROAD_DEEP_PATHWAYS, BROAD_UNITS_PER_PATHWAY, TOKEN_BUDGETS } from '@/lib/retrieval-budgets';
+import { fitsWhole, writeUpGrounding, type WriteUp, type WriteUpDoc, type WriteUpScope } from '@/lib/write-up-search';
 import { recordAiUsage } from '@/lib/ai-usage';
 import { logError } from '@/lib/errors';
-import { datedLine } from '@/lib/wiki-loader';
 import { DIMENSIONS, STAGES, UNIT_TYPES, type DimensionCode, type Stage, type UnitType } from '@/lib/dimensions';
 
 // Grounding for Explore and Analyse (docs/features/pathway-storage/, PS-07).
@@ -14,19 +15,28 @@ import { DIMENSIONS, STAGES, UNIT_TYPES, type DimensionCode, type Stage, type Un
 //
 //   1. Claude Haiku works out the kind of question (forced tool use, thinking
 //      off) — about one pathway (UC1), the person's own situation, across
-//      pathways (UC2) or common patterns (UC3) — plus any named pathway and
-//      dimension / stage / unit-type filters, and a search text.
-//   2. Hybrid search (match_pathway_units: vector + full text + labels).
-//      A question about one pathway gets its full write-up instead, plus its
-//      original documents when Haiku finds the write-up doesn't answer it
-//      (pathwayPassages).
-//   3. The results are shaped per kind. Pattern counts are computed here, in
+//      pathways (UC2) or common patterns (UC3) — plus any named pathway,
+//      dimension / stage / unit-type filters, whether it wants an overview,
+//      and a search text.
+//   2. Hybrid search everywhere (vector + keywords, fused by rank):
+//        lessons across pathways — match_pathway_units (full text + vector)
+//        inside one write-up     — lib/write-up-search.ts (BM25 + vector),
+//                                  each hit widened to its whole lesson
+//      A write-up is sent whole only when it fits its token budget; past
+//      that, the passages the question needs plus an outline of the rest.
+//      Answers come from the published write-up alone: a pathway's original
+//      source documents are never added to a prompt. Pathways are generated
+//      as full conversions of their sources (content/pathway-generation-
+//      prompt.md), and the originals hold unreviewed text — internal notes,
+//      claims the write-up deliberately left out.
+//   3. The results are shaped per kind, each part to a token budget
+//      (lib/retrieval-budgets.ts). Pattern counts are computed here, in
 //      code, never left to the model.
 //
 // Nothing here throws on a classifier or embedding failure: a failed
 // classification falls back to the surface's default kind, and a failed
-// embedding searches by full text and labels alone. A database error does
-// throw — the route's withErrorHandling answers it.
+// embedding searches by keywords alone. A database error on the lesson search
+// does throw — the route's withErrorHandling answers it.
 
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 export const CLASSIFIER_MODEL = 'claude-haiku-5-5';
@@ -35,20 +45,21 @@ export const QUERY_KINDS = ['specific', 'situation', 'broad', 'patterns'] as con
 export type QueryKind = (typeof QUERY_KINDS)[number];
 
 // Where the grounding is for. 'explore-pathway' is the library chat with one
-// pathway open (always UC1 on that pathway, no classifier call); 'document'
-// is an Analysis Document / Executive Summary (always the user's situation).
+// pathway open (always UC1 on that pathway; Haiku only rewrites the search
+// text); 'document' is an Analysis Document / Executive Summary (always the
+// user's situation).
 export type Surface = 'analyse' | 'contribute' | 'explore-pathway' | 'explore-overview' | 'document';
 
-// Starting limits (architecture Q7), tuned with the test set.
+// How many pathways / lessons each kind looks at. What they cost in the
+// prompt is set by TOKEN_BUDGETS.
 export const LIMITS = {
   specific: { documents: 2, passages: 5 },
   situation: { pathways: 3, documents: 2, units: 30 },
-  broad: { pathways: 8, units: 30 },
+  broad: { pathways: 8, units: 40 },
   patterns: { units: 40 },
 } as const;
 
 const SELECTION_TURNS = 6;
-const SELECTION_TURN_CHARS = 2000;
 
 export interface Classification {
   kind: QueryKind;
@@ -56,6 +67,8 @@ export interface Classification {
   dimension?: DimensionCode;
   stage?: Stage;
   unitTypes?: UnitType[];
+  // 'overview': a general introduction to a whole pathway.
+  scope?: WriteUpScope;
   searchText: string;
   fromModel: boolean;
 }
@@ -78,15 +91,8 @@ export interface UnitHit {
   score: number;
 }
 
-export interface Passage {
-  source_key: string;
-  file_name: string;
-  chunk_index: number;
-  text: string;
-  is_public: boolean;
-}
-
 type ChatMessage = { role: string; content: unknown };
+type PathwayName = Pick<PublishedCard, 'slug' | 'title' | 'sector'>;
 
 function textOf(content: unknown): string {
   if (typeof content === 'string') return content;
@@ -112,6 +118,10 @@ export function defaultClassification(surface: Surface, messages: ChatMessage[],
   return { kind: 'situation', slugs: [], searchText, fromModel: false };
 }
 
+function usageFlowOf(surface: Surface, flow?: string | null): string | null {
+  return surface === 'explore-overview' || surface === 'explore-pathway' ? 'explore' : flow ?? null;
+}
+
 // ── 1. Classify ───────────────────────────────────────────────────────────
 
 function classifyTool(slugs: string[]): Anthropic.Tool {
@@ -132,6 +142,12 @@ function classifyTool(slugs: string[]): Anthropic.Tool {
           items: { type: 'string', enum: slugs.length ? slugs : ['none'] },
           description: 'Slugs of pathways the question names or clearly means. Empty unless kind is specific.',
         },
+        scope: {
+          type: 'string',
+          enum: ['overview', 'detail'],
+          description:
+            "overview = a general introduction to a whole pathway ('tell me about X', 'give me details about X', 'what is X'); detail = one particular aspect, or anything else.",
+        },
         dimension: { type: ['string', 'null'], enum: [...DIMENSIONS.map((d) => d.code), null] },
         stage: { type: ['string', 'null'], enum: [...STAGES, null] },
         unit_types: { type: 'array', items: { type: 'string', enum: [...UNIT_TYPES] } },
@@ -145,10 +161,10 @@ function classifyTool(slugs: string[]): Anthropic.Tool {
   };
 }
 
-function classifierPrompt(messages: ChatMessage[], published: PublishedCard[], openSlug?: string | null): string {
+function classifierPrompt(messages: ChatMessage[], published: PathwayName[], openSlug?: string | null): string {
   const turns = messages
     .slice(-SELECTION_TURNS)
-    .map((m) => `${m.role.toUpperCase()}: ${textOf(m.content).slice(0, SELECTION_TURN_CHARS)}`)
+    .map((m) => `${m.role.toUpperCase()}: ${truncateToTokens(textOf(m.content), TOKEN_BUDGETS.classifierTurn)}`)
     .join('\n\n');
   const list = published.map((p) => `- ${p.slug}: ${p.title}${p.sector ? ` (${p.sector})` : ''}`).join('\n');
   return [
@@ -167,19 +183,21 @@ function classifierPrompt(messages: ChatMessage[], published: PublishedCard[], o
 export async function classifyQuery(opts: {
   messages: ChatMessage[];
   surface: Surface;
-  published: PublishedCard[];
+  published: PathwayName[];
   openSlug?: string | null;
   flow?: string | null;
 }): Promise<Classification> {
   const fallback = defaultClassification(opts.surface, opts.messages, opts.openSlug);
-  // No classifier call where the kind is already known: an open pathway is
-  // UC1, a document is the user's situation, and the contributor's chat only
-  // uses the corpus as a style reference (its situation is enough).
-  if (opts.surface === 'explore-pathway' || opts.surface === 'document' || opts.surface === 'contribute') return fallback;
+  // No classifier call where nothing is left to decide: a document is the
+  // user's situation, and the contributor's chat only uses the corpus as a
+  // style reference (its situation is enough). An open pathway is always
+  // UC1 on it, but Haiku still writes the search text (follow-ups like "who
+  // paid for it?") and says whether it wants an overview.
+  if (opts.surface === 'document' || opts.surface === 'contribute') return fallback;
   if (!fallback.searchText) return fallback;
 
   const slugs = opts.published.map((p) => p.slug);
-  const usageFlow = opts.surface === 'explore-overview' ? 'explore' : opts.flow ?? null;
+  const usageFlow = usageFlowOf(opts.surface, opts.flow);
   try {
     const result = await anthropic.messages.create({
       model: CLASSIFIER_MODEL,
@@ -196,6 +214,12 @@ export async function classifyQuery(opts: {
     if (!tool || tool.type !== 'tool_use') return fallback;
     const input = tool.input as Record<string, unknown>;
 
+    const searchText = typeof input.search_text === 'string' && input.search_text.trim() ? input.search_text.trim() : fallback.searchText;
+    const scope: WriteUpScope | undefined = input.scope === 'overview' || input.scope === 'detail' ? input.scope : undefined;
+    if (opts.surface === 'explore-pathway' && opts.openSlug) {
+      return { kind: 'specific', slugs: [opts.openSlug], ...(scope ? { scope } : {}), searchText, fromModel: true };
+    }
+
     const kind = QUERY_KINDS.find((k) => k === input.kind);
     if (!kind) return fallback;
     const known = new Set(slugs);
@@ -207,7 +231,6 @@ export async function classifyQuery(opts: {
     const unitTypes = Array.isArray(input.unit_types)
       ? input.unit_types.filter((t): t is UnitType => (UNIT_TYPES as readonly string[]).includes(t as string))
       : [];
-    const searchText = typeof input.search_text === 'string' && input.search_text.trim() ? input.search_text.trim() : fallback.searchText;
 
     // "specific" with no pathway we know of is really a broad question.
     const finalKind: QueryKind = kind === 'specific' && named.length === 0 ? (opts.openSlug ? 'specific' : 'broad') : kind;
@@ -217,6 +240,7 @@ export async function classifyQuery(opts: {
       ...(dimension ? { dimension } : {}),
       ...(stage ? { stage } : {}),
       ...(unitTypes.length ? { unitTypes } : {}),
+      ...(scope ? { scope } : {}),
       searchText,
       fromModel: true,
     };
@@ -235,9 +259,16 @@ async function queryVector(searchText: string): Promise<string | null> {
     const [v] = await embedTexts([searchText]);
     return v ? toPgVector(v) : null;
   } catch {
-    // embedTexts logged it; search by full text + labels alone.
+    // embedTexts logged it; search by keywords alone.
     return null;
   }
+}
+
+// The question's vector, embedded on first use and at most once per message
+// however many searches share it.
+export function vectorOnce(searchText: string): () => Promise<string | null> {
+  let vector: Promise<string | null> | null = null;
+  return () => (vector ??= queryVector(searchText));
 }
 
 export async function hybridSearch(opts: {
@@ -263,196 +294,47 @@ export async function hybridSearch(opts: {
   return (data ?? []) as UnitHit[];
 }
 
-async function sourcePassages(slug: string, vector: string | null, count: number): Promise<Passage[]> {
-  if (!vector) return [];
-  const { data, error } = await createAdminClient().rpc('match_source_chunks', {
-    query_embedding: vector,
-    pathway_slug: slug,
-    match_count: count,
-  });
-  if (error) throw error;
-  // The RPC returns public sources only; checked again here so a
-  // contributor-only passage can never reach an adopter.
-  return ((data ?? []) as Passage[]).filter((p) => p.is_public === true);
+// Below this many distinct pathways, a search narrowed by the classifier's
+// dimension / stage / unit-type filters is topped up with an unfiltered one.
+export const RELAX_BELOW_PATHWAYS = 3;
+
+type SearchFilters = { dimension?: DimensionCode; stage?: Stage; unitTypes?: UnitType[] };
+
+// What the search did, for the routing log.
+interface SearchTrace {
+  filteredPathways: number | null; // distinct pathways the filtered search found; null when unfiltered
+  relaxed: boolean;
 }
 
-// ── One pathway: write-up first, original documents when it falls short ──
-//
-// For a question about one published pathway (UC1), the model always gets
-// the full write-up. Its original documents are added only when the
-// write-up doesn't answer the question:
-//
-//   1. No public originals → nothing to add (no model call).
-//   2. The write-up passages nearest the question (pathway_doc_chunks,
-//      embedded at publish) go to Claude Haiku, which says whether they
-//      answer it. If they do → nothing to add.
-//   3. Otherwise the originals' text is added directly — it is never
-//      embedded for contributor pathways. All of it when it fits
-//      SOURCE_TEXT_BUDGET; past that, the passages that best match the
-//      question (seeded pathways' embedded passages first, then by shared
-//      keywords), so a long document never floods the prompt.
-//
-// When the coverage check can't run (no vector, no indexed write-up, a
-// Haiku error) the originals are added: a wasted few thousand tokens beats
-// a "not documented" answer the documents could have given.
+// The classifier's filters are a preference, not a requirement: Haiku sets
+// them inconsistently (the same question gets a stage on one run and none on
+// the next), and as hard SQL filters they can silently drop every pathway
+// outside one cell. So when the filtered search finds fewer than
+// RELAX_BELOW_PATHWAYS pathways, it is topped up with the same search
+// unfiltered — filtered hits first, then the rest, up to `count`. `slugs`
+// (the user's sector) is kept in both.
+async function searchUnits(opts: {
+  searchText: string;
+  vector: () => Promise<string | null>;
+  slugs?: string[];
+  filters: SearchFilters;
+  count: number;
+  trace: SearchTrace;
+}): Promise<UnitHit[]> {
+  const { dimension, stage, unitTypes } = opts.filters;
+  const vector = await opts.vector();
+  const base = { searchText: opts.searchText, vector, slugs: opts.slugs, count: opts.count };
+  const filtered = await hybridSearch({ ...base, dimension, stage, unitTypes });
+  if (!dimension && !stage && !unitTypes?.length) return filtered;
 
-export const COVERAGE_MODEL = CLASSIFIER_MODEL;
-// ~15k tokens of original text per question at most.
-export const SOURCE_TEXT_BUDGET = 60_000;
-const COVERAGE_PASSAGES = 5;
+  const pathways = new Set(filtered.map((u) => u.slug)).size;
+  opts.trace.filteredPathways = pathways;
+  if (pathways >= RELAX_BELOW_PATHWAYS) return filtered;
 
-interface DocPassage {
-  section: string;
-  text: string;
-  similarity: number;
-}
-
-async function writeUpPassages(slug: string, vector: string | null): Promise<DocPassage[]> {
-  if (!vector) return [];
-  const { data, error } = await createAdminClient().rpc('match_pathway_doc_chunks', {
-    query_embedding: vector,
-    pathway_slug: slug,
-    match_count: COVERAGE_PASSAGES,
-  });
-  if (error) throw error;
-  return (data ?? []) as DocPassage[];
-}
-
-function coverageTool(): Anthropic.Tool {
-  return {
-    name: 'judge_coverage',
-    description: 'Say whether the pathway write-up excerpts answer the question.',
-    input_schema: {
-      type: 'object',
-      properties: {
-        answered: {
-          type: 'boolean',
-          description: 'true only if the excerpts contain the specific facts the question asks for; false if they are silent, only general, or only partly answer it.',
-        },
-      },
-      required: ['answered'],
-    },
-  };
-}
-
-// true / false from Haiku; null when it couldn't say (error, no tool call).
-export async function writeUpAnswers(question: string, passages: DocPassage[], flow: string | null = null): Promise<boolean | null> {
-  const excerpts = passages.map((p, i) => `[${i + 1}] ${p.text}`).join('\n\n');
-  try {
-    const result = await anthropic.messages.create(
-      {
-        model: COVERAGE_MODEL,
-        max_tokens: 100,
-        thinking: { type: 'disabled' },
-        output_config: { effort: 'low' },
-        tools: [coverageTool()],
-        tool_choice: { type: 'tool', name: 'judge_coverage' },
-        messages: [
-          {
-            role: 'user',
-            content: `Question about one AI deployment pathway:\n${question}\n\nExcerpts from that pathway's write-up (the closest matches to the question):\n\n${excerpts}`,
-          },
-        ],
-      },
-      { maxRetries: 2 }
-    );
-    recordAiUsage({ mode: 'retrieval-coverage', flow, model: result.model, usage: result.usage, ok: true });
-    const tool = result.content.find((b) => b.type === 'tool_use');
-    if (!tool || tool.type !== 'tool_use') return null;
-    const answered = (tool.input as { answered?: unknown }).answered;
-    return typeof answered === 'boolean' ? answered : null;
-  } catch (err) {
-    recordAiUsage({ mode: 'retrieval-coverage', flow, model: COVERAGE_MODEL, ok: false });
-    logError('lib/retrieval', err, { step: 'coverage' });
-    return null;
-  }
-}
-
-// The originals' text for the prompt, within the budget. Whole documents
-// when they all fit; otherwise the best-matching passages, each file's in
-// document order.
-export function selectSourceText(sources: SourceText[], question: string, preferred: Passage[] = [], budget = SOURCE_TEXT_BUDGET): string {
-  const total = sources.reduce((n, s) => n + s.text.length, 0);
-  if (total <= budget) {
-    return sources.map((s) => `### Source document: ${s.file_name}\n${s.text.trim()}`).join('\n\n');
-  }
-
-  const keywords = keywordsOf(question);
-  type Pick = { file: string; order: number; text: string; rank: number };
-  const candidates: Pick[] = [];
-  preferred.forEach((p, i) => candidates.push({ file: p.file_name, order: p.chunk_index, text: p.text, rank: 1000 - i }));
-  for (const s of sources) {
-    chunkText(s.text).forEach((text, i) => {
-      const score = keywordScore(text, keywords);
-      if (score > 0) candidates.push({ file: s.file_name, order: i, text, rank: score });
-    });
-  }
-  candidates.sort((a, b) => b.rank - a.rank);
-
-  const pick = (list: Pick[]): Pick[] => {
-    const chosen: Pick[] = [];
-    const seen = new Set<string>();
-    let used = 0;
-    for (const c of list) {
-      if (seen.has(c.text) || used + c.text.length > budget) continue;
-      seen.add(c.text);
-      chosen.push(c);
-      used += c.text.length;
-    }
-    return chosen;
-  };
-
-  let chosen = pick(candidates);
-  let label = 'excerpts';
-  if (chosen.length === 0) {
-    // Nothing shares a word with the question (a paraphrase, another
-    // language). The write-up was already judged not to answer it, so give
-    // the model each document's opening passages — taken in turn, so every
-    // file gets a share — rather than nothing.
-    const opening: Pick[] = [];
-    sources.forEach((s, f) => chunkText(s.text).forEach((text, i) => opening.push({ file: s.file_name, order: i, text, rank: -(i * sources.length + f) })));
-    chosen = pick(opening.sort((a, b) => b.rank - a.rank));
-    label = 'opening excerpts';
-  }
-  if (chosen.length === 0) return '';
-
-  const byFile = new Map<string, Pick[]>();
-  for (const c of chosen) byFile.set(c.file, [...(byFile.get(c.file) ?? []), c]);
-  return [...byFile.entries()]
-    .map(([file, picks]) => {
-      const parts = picks.sort((a, b) => a.order - b.order).map((p) => p.text);
-      return `### Source document: ${file} (${label})\n${parts.join('\n\n[…]\n\n')}`;
-    })
-    .join('\n\n');
-}
-
-// The original-document text to add for a question about one published
-// pathway — '' when the write-up answers it, or there are no originals.
-// `flow` is only for the usage record ('explore' for the library).
-export async function pathwayPassages(slug: string, searchText: string, flow: string | null = null): Promise<string> {
-  if (!searchText) return '';
-  const sources = await publicSourceTexts(slug);
-  if (sources.length === 0) return '';
-
-  const vector = await queryVector(searchText);
-  // Both searches only refine what is added; a failure (e.g. the RPC not
-  // deployed yet, or a transient error) adds the originals unrefined rather
-  // than failing the whole chat.
-  const nearest = await writeUpPassages(slug, vector).catch((err) => {
-    logError('lib/retrieval', err, { step: 'write-up passages', pathway_slug: slug });
-    return [] as DocPassage[];
-  });
-  if (nearest.length > 0 && (await writeUpAnswers(searchText, nearest, flow)) === true) return '';
-
-  const total = sources.reduce((n, s) => n + s.text.length, 0);
-  const preferred =
-    total > SOURCE_TEXT_BUDGET
-      ? await sourcePassages(slug, vector, LIMITS.specific.passages).catch((err) => {
-          logError('lib/retrieval', err, { step: 'source passages', pathway_slug: slug });
-          return [] as Passage[];
-        })
-      : [];
-  return selectSourceText(sources, searchText, preferred);
+  opts.trace.relaxed = true;
+  const open = await hybridSearch(base);
+  const have = new Set(filtered.map((u) => u.id));
+  return [...filtered, ...open.filter((u) => !have.has(u.id))].slice(0, opts.count);
 }
 
 // ── 3. Shape ──────────────────────────────────────────────────────────────
@@ -493,9 +375,24 @@ function unitBlock(u: UnitHit): string {
   return `#### From "${u.pathway_title}" (${u.slug}), Unit ${u.unit_number}\n${u.body}`;
 }
 
-function documentBlock(doc: { slug: string; content: string; contributor_org: string | null; created_at: string }): string {
-  const contributor = doc.contributor_org ? `Contributed by: ${doc.contributor_org}\n\n` : '';
-  return `# Pathway: ${doc.slug}\n\n${contributor}${datedLine(doc.content, doc.created_at)}${adopterDocument(doc)}`;
+function unitLine(u: UnitHit): string {
+  return `- From "${u.pathway_title}" (${u.slug}), Unit ${u.unit_number}: ${u.title}`;
+}
+
+// Lessons in rank order: in full while `budget` tokens last, then by title
+// only, so a long list stays visible without its full cost.
+function unitList(units: UnitHit[], budget: { left: number }): string[] {
+  return units.map((u) => {
+    const block = unitBlock(u);
+    const cost = estimateTokens(block);
+    if (cost > budget.left) return unitLine(u);
+    budget.left -= cost;
+    return block;
+  });
+}
+
+function joinUnits(lines: string[]): string {
+  return lines.reduce((out, line, i) => (i === 0 ? line : `${out}${line.startsWith('- ') && lines[i - 1].startsWith('- ') ? '\n' : '\n\n'}${line}`), '');
 }
 
 const NOTHING = 'No published pathway documents anything that matches this question. Say so plainly; do not fill the gap with general knowledge.';
@@ -504,6 +401,8 @@ export interface Grounding {
   kind: QueryKind;
   text: string;
   slugs: string[]; // pathways the grounding drew on
+  // How each write-up was sent ('whole' | 'passages' | 'overview'), by slug.
+  writeUps?: Record<string, WriteUp['mode']>;
 }
 
 export async function buildGrounding(opts: {
@@ -521,24 +420,99 @@ export async function buildGrounding(opts: {
 
   const cls = await classifyQuery({ messages: opts.messages, surface: opts.surface, published, openSlug: opts.openSlug, flow: opts.flow });
   const searchText = (opts.situationText && opts.surface === 'document' ? opts.situationText : cls.searchText) || '';
-  const filters = { dimension: cls.dimension, stage: cls.stage, unitTypes: cls.unitTypes };
+  const trace: SearchTrace = { filteredPathways: null, relaxed: false };
+  const grounding = await shapeGrounding(opts, published, cls, searchText, trace);
+  logRouting(opts, cls, searchText, trace, grounding);
+  return grounding;
+}
+
+// The library chat with one pathway open: its write-up (whole when it fits,
+// otherwise the passages the latest question needs, or an overview on the
+// opening turn). `stable`: the write-up text is the same every turn (sent
+// whole), so it can sit in the cached part of the prompt.
+export async function openPathwayGrounding(opts: {
+  doc: WriteUpDoc;
+  messages: ChatMessage[];
+  flow?: string | null;
+}): Promise<{ writeUp: string; stable: boolean }> {
+  const { doc } = opts;
+  const budget = TOKEN_BUDGETS.specificOne;
+  const flow = opts.flow ?? 'explore';
+  // A write-up that goes whole isn't searched, so Haiku is only asked for a
+  // search text when the passages depend on it.
+  const cls: Classification =
+    opts.messages.length && !fitsWhole(doc, budget)
+      ? await classifyQuery({ messages: opts.messages, surface: 'explore-pathway', published: [{ slug: doc.slug, title: doc.title, sector: '' }], openSlug: doc.slug, flow })
+      : defaultClassification('explore-pathway', opts.messages, doc.slug);
+  const scope: WriteUpScope = cls.scope ?? (cls.searchText ? 'detail' : 'overview');
+  const vector = vectorOnce(cls.searchText);
+  const writeUp = await writeUpGrounding(doc, { searchText: cls.searchText, vector, budget, scope });
+  logRouting({ surface: 'explore-pathway', flow, openSlug: doc.slug }, cls, cls.searchText, { filteredPathways: null, relaxed: false }, {
+    kind: 'specific',
+    text: writeUp.text,
+    slugs: [doc.slug],
+    writeUps: { [doc.slug]: writeUp.mode },
+  });
+  return { writeUp: writeUp.text, stable: writeUp.mode === 'whole' };
+}
+
+// One line per grounded message: what the classifier decided, what the
+// search returned and what it cost, so a pathway missing from an answer can
+// be traced to routing (kind / filters / search text) or to the model
+// leaving it out.
+function logRouting(
+  opts: { surface: Surface; flow?: string | null; openSlug?: string | null },
+  cls: Classification,
+  searchText: string,
+  trace: SearchTrace,
+  grounding: Grounding
+) {
+  try {
+    console.info(
+      '[retrieval] routed',
+      JSON.stringify({
+        surface: opts.surface,
+        flow: opts.flow ?? null,
+        open_slug: opts.openSlug ?? null,
+        kind: cls.kind,
+        from_model: cls.fromModel,
+        named_slugs: cls.slugs,
+        dimension: cls.dimension ?? null,
+        stage: cls.stage ?? null,
+        unit_types: cls.unitTypes ?? [],
+        scope: cls.scope ?? null,
+        search_text: searchText.slice(0, 200),
+        filtered_pathways: trace.filteredPathways,
+        relaxed: trace.relaxed,
+        result_slugs: grounding.slugs,
+        write_ups: grounding.writeUps ?? {},
+        grounding_tokens: estimateTokens(grounding.text),
+      })
+    );
+  } catch {
+    // Logging must never break a chat.
+  }
+}
+
+async function shapeGrounding(
+  opts: { surface: Surface; sector?: string | null; flow?: string | null },
+  published: PublishedCard[],
+  cls: Classification,
+  searchText: string,
+  trace: SearchTrace
+): Promise<Grounding> {
+  const filters: SearchFilters = { dimension: cls.dimension, stage: cls.stage, unitTypes: cls.unitTypes };
+  const vector = vectorOnce(searchText);
+  const modes = (docs: { slug: string }[], ups: WriteUp[]) => Object.fromEntries(docs.map((d, i) => [d.slug, ups[i].mode]));
 
   if (cls.kind === 'specific') {
-    const slugs = cls.slugs.slice(0, LIMITS.specific.documents);
-    const docs = await getPublishedDocuments(slugs);
+    const docs = await getPublishedDocuments(cls.slugs.slice(0, LIMITS.specific.documents));
     if (docs.length === 0) return { kind: 'specific', text: NOTHING, slugs: [] };
-    const parts = docs.map(documentBlock);
-    // Source passages only for one pathway, and only when it has public
-    // originals (seeded pathways) — the fallback for what the write-up lacks.
-    if (docs.length === 1 && searchText) {
-      const passages = await pathwayPassages(docs[0].slug, searchText, opts.surface === 'explore-overview' ? 'explore' : opts.flow ?? null);
-      if (passages) {
-        parts.push(
-          `## "${docs[0].title}"'s original documents\n\nThe write-up above may not fully answer this question, so its original documents follow. Use them ONLY for what the write-up doesn't answer, and say the answer comes from the source document, naming the file.\n\n${passages}`
-        );
-      }
-    }
-    return { kind: 'specific', text: parts.join('\n\n---\n\n'), slugs: docs.map((d) => d.slug) };
+    const budget = docs.length === 1 ? TOKEN_BUDGETS.specificOne : TOKEN_BUDGETS.specificEach;
+    const scope = cls.scope ?? 'detail';
+    const ups = await Promise.all(docs.map((d) => writeUpGrounding(d, { searchText, vector, budget, scope })));
+    const parts = ups.map((u) => u.text);
+    return { kind: 'specific', text: parts.join('\n\n---\n\n'), slugs: docs.map((d) => d.slug), writeUps: modes(docs, ups) };
   }
 
   if (cls.kind === 'situation') {
@@ -546,7 +520,7 @@ export async function buildGrounding(opts: {
     const sectorSlugs = sector
       ? published.filter((p) => p.sector && (p.sector.toLowerCase().includes(sector) || sector.includes(p.sector.toLowerCase()))).map((p) => p.slug)
       : [];
-    const units = await hybridSearch({ searchText, slugs: sectorSlugs, ...filters, count: LIMITS.situation.units });
+    const units = await searchUnits({ searchText, vector, slugs: sectorSlugs, filters, count: LIMITS.situation.units, trace });
     const ranked: string[] = [];
     for (const u of units) if (!ranked.includes(u.slug)) ranked.push(u.slug);
     const top = ranked.slice(0, LIMITS.situation.pathways);
@@ -554,48 +528,80 @@ export async function buildGrounding(opts: {
     const docs = (await getPublishedDocuments(top.slice(0, LIMITS.situation.documents))).sort(
       (a, b) => top.indexOf(a.slug) - top.indexOf(b.slug)
     );
+    const budget = opts.surface === 'document' ? TOKEN_BUDGETS.documentEach : TOKEN_BUDGETS.situationEach;
+    const ups = await Promise.all(docs.map((d) => writeUpGrounding(d, { searchText, vector, budget, scope: 'detail' })));
     const rest = units.filter((u) => top.includes(u.slug) && !docs.some((d) => d.slug === u.slug));
     const parts = [
       sectorSlugs.length
         ? `These pathways are from the same sector as the user (${opts.sector}). Present one as matching their situation only if it is also the same kind of problem.`
         : 'No published pathway is from the same sector as the user, as far as is known. Any pathway below is an adjacent match: say so in the same breath.',
-      ...docs.map(documentBlock),
-      ...(rest.length ? [`## Further relevant lessons\n\n${rest.map(unitBlock).join('\n\n')}`] : []),
+      ...ups.map((u) => u.text),
+      ...(rest.length ? [`## Further relevant lessons\n\n${joinUnits(unitList(rest, { left: TOKEN_BUDGETS.situationUnits }))}`] : []),
     ];
-    return { kind: 'situation', text: parts.join('\n\n---\n\n'), slugs: top };
+    return { kind: 'situation', text: parts.join('\n\n---\n\n'), slugs: top, writeUps: modes(docs, ups) };
   }
 
   if (cls.kind === 'broad') {
-    const units = await hybridSearch({ searchText, ...filters, count: LIMITS.broad.units });
+    const units = await searchUnits({ searchText, vector, filters, count: LIMITS.broad.units, trace });
+    // At most LIMITS.broad.pathways pathways, and at most
+    // BROAD_UNITS_PER_PATHWAY lessons from any one, so a long pathway
+    // can't crowd the others out.
     const kept: UnitHit[] = [];
     const seen: string[] = [];
+    const perPathway = new Map<string, number>();
     for (const u of units) {
       if (!seen.includes(u.slug)) {
         if (seen.length >= LIMITS.broad.pathways) continue;
         seen.push(u.slug);
       }
+      const n = perPathway.get(u.slug) ?? 0;
+      if (n >= BROAD_UNITS_PER_PATHWAY) continue;
+      perPathway.set(u.slug, n + 1);
       kept.push(u);
     }
     if (kept.length === 0) return { kind: 'broad', text: NOTHING, slugs: [] };
+
+    // Second stage: the closest pathways' write-ups, searched for the same
+    // question, for what their lessons alone don't carry.
+    const deepSlugs = seen.slice(0, BROAD_DEEP_PATHWAYS);
+    const deepDocs = (await getPublishedDocuments(deepSlugs)).sort((a, b) => deepSlugs.indexOf(a.slug) - deepSlugs.indexOf(b.slug));
+    const deep = await Promise.all(
+      deepDocs.map((d) =>
+        writeUpGrounding(d, {
+          searchText,
+          vector,
+          budget: TOKEN_BUDGETS.broadEach,
+          scope: 'detail',
+          header: 'minimal',
+          allowWhole: false,
+          exclude: kept.filter((u) => u.slug === d.slug).map((u) => u.body),
+        })
+      )
+    );
+    const deepText = deep.map((u) => u.text).filter(Boolean);
     const text =
-      `## Lessons across pathways (${seen.length} pathway${seen.length === 1 ? '' : 's'})\n\nAnswer from every pathway below that genuinely fits the question, closest match first; leave out any that are only a stretch. Credit every point to the pathway it comes from. Name any part of the question none of them covers as a gap.\n\n` +
-      kept.map(unitBlock).join('\n\n');
-    return { kind: 'broad', text, slugs: seen };
+      `## Lessons across pathways (${seen.length} pathway${seen.length === 1 ? '' : 's'})\n\nAnswer from every pathway below that genuinely fits the question, closest match first; leave out any that are only a stretch. Credit every point to the pathway it comes from. Name any part of the question none of them covers as a gap. A lesson listed by title only is relevant too; mention it if it fits, without inventing its details.\n\n` +
+      joinUnits(unitList(kept, { left: TOKEN_BUDGETS.broadUnits })) +
+      (deepText.length
+        ? `\n\n## More from the closest pathways' write-ups\n\nPassages from the write-ups of the closest matches, for detail the lessons above don't carry. Credit them to their pathway the same way.\n\n${deepText.join('\n\n')}`
+        : '');
+    return { kind: 'broad', text, slugs: seen, writeUps: modes(deepDocs, deep) };
   }
 
   // patterns
-  const units = await hybridSearch({ searchText, ...filters, count: LIMITS.patterns.units });
+  const units = await searchUnits({ searchText, vector, filters, count: LIMITS.patterns.units, trace });
   if (units.length === 0) return { kind: 'patterns', text: NOTHING, slugs: [] };
   const groups = groupPatterns(units);
+  const budget = { left: TOKEN_BUDGETS.patternUnits };
   const text =
-    '## Lessons grouped by where they sit in the framework\n\nThe pathway counts below are exact. Call something a common pattern ONLY when a group says 2 or more pathways; for a group from one pathway, say that only one pathway shows it.\n\n' +
+    '## Lessons grouped by where they sit in the framework\n\nThe pathway counts below are exact. Call something a common pattern ONLY when a group says 2 or more pathways; for a group from one pathway, say that only one pathway shows it. A lesson listed by title only still counts; mention it if it fits, without inventing its details.\n\n' +
     groups
       .map((g) => {
         const head =
           g.pathways.length >= 2
             ? `### Seen in ${g.pathways.length} pathways (${g.pathways.join(', ')})`
             : `### Only one pathway shows this (${g.pathways[0]})`;
-        return `${head} — ${g.stage} · ${subCategoryName(g.sub_category)} · ${g.unit_type}\n\n${g.units.map(unitBlock).join('\n\n')}`;
+        return `${head} — ${g.stage} · ${subCategoryName(g.sub_category)} · ${g.unit_type}\n\n${joinUnits(unitList(g.units, budget))}`;
       })
       .join('\n\n');
   const slugs = [...new Set(units.map((u) => u.slug))];

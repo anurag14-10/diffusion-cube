@@ -128,7 +128,6 @@ ${explorer ? `- ${PATHWAY_CONTEXT_RULE} "MahaVISTAAR — a voice line Maharashtr
 - When you draw on several pathways, credit every point to the pathway it came from, and name any part of the question none of them covers as a gap.`}
 - Call something a common pattern only when the pathway section says 2 or more pathways show it (those counts are exact — never recount or estimate them). For a lesson only one pathway shows, say that only one pathway shows it.
 ${explorer ? `- When a lesson's "fails when" condition matches the user's situation, say so in plain words ("this didn't hold where…"). When it's "Not documented in the source", say the pathway doesn't say when it stops working rather than implying it always transfers.` : `- When a lesson's "fails when" condition matches the user's situation, say so. When it's "Not documented in the source", say the pathway doesn't say when it fails rather than implying it always transfers.`}
-- A passage marked as from a pathway's source document is a fallback: use it only when that pathway's write-up doesn't answer the question, and say the answer comes from its source document, naming the file ("This isn't in the MahaVISTAAR write-up, but its source document Vendor-Evaluation.pdf says…").
 - Important: the framework document above uses MahaVISTAAR as its illustrative "Corpus example" in most rows of its question bank. That's an artifact of how the framework document itself was written — it does NOT mean MahaVISTAAR is the best match for this particular user, and you should not let seeing it repeatedly in that table pull you back to it. Treat those corpus-example cells as showing the FORMAT of a good answer, not a recommendation of which pathway to cite. Before naming a pathway, actively check whether one of the corpus's other pathways (see the enumeration above) is a genuinely closer match — don't default to MahaVISTAAR just because it's the one the framework happens to illustrate with most often.
 - Match depth to the corpus: a real decision, a failure-and-fix, a playbook step. Never implementation detail (a specific UX flow, pipeline design, vendor choice) the corpus doesn't actually ground — that's a call for whoever's building it.
 - Use the stage-weighting tables silently: weight your attention toward what the framework marks Primary for the deployment's current stage when judging what's strong or thin.
@@ -863,16 +862,18 @@ Your entire response must be the document itself (or the fallback line above) �
 // persisted mid-conversation, so there's no state to carry forward beyond
 // the conversation itself.
 
-// One pathway selected — grounded ONLY in that pathway's full document.
-// `sourcePassages`: the pathway's original documents (whole, or the parts
-// that best match the latest question), added only when Haiku finds the
-// write-up doesn't answer it (lib/retrieval.ts pathwayPassages) — a fallback
-// for what the write-up doesn't cover. Per-message, so after the cache break.
+// One pathway selected — grounded ONLY in that pathway's write-up
+// (lib/retrieval.ts openPathwayGrounding): the whole document when it fits
+// its token budget (`documentIsStable` — the same every turn, so cached),
+// otherwise an outline plus the passages the latest question needs, which
+// change per message and so go after the cache break. The pathway's original
+// source documents are never added: answers come from the write-up alone.
 export function libraryPathwaySystemPrompt(
   document: string,
   toolkitAssets: ToolkitAssetPromptEntry[] = [],
-  sourcePassages = ''
+  documentIsStable = true
 ): string {
+  const perTurn = documentIsStable ? '' : `\nPATHWAY DOCUMENT (the parts of it that matter for the latest question):\n${document}\n`;
   const toolkitAssetsBlock = toolkitAssets.length
     ? `\nTOOLKIT ASSET FILES:\n${toolkitAssetTimingRules(
         'this pathway',
@@ -899,13 +900,7 @@ Dates matter for some facts. Today is ${new Date().toISOString().slice(0, 10)}. 
 
 Always end your reply with a short, specific question that invites the user to go deeper — pointing at one concrete angle of this same pathway, in plain words (who it was built for, how it was run or funded, what changed as it grew). Don't use the question to bring in another pathway. Never end on a flat statement — except the "not in here" reply above, which ends plainly.
 
-PATHWAY DOCUMENT:
-${document}
-${toolkitAssetsBlock}${
-    sourcePassages
-      ? `${PROMPT_CACHE_BREAK}\nSOURCE DOCUMENTS (this pathway's original documents, added because the write-up may not answer the latest question):\nUse these only when the pathway document above doesn't answer the question. When you do, say plainly that it isn't in the pathway write-up but its source document says so, and name the file — e.g. "This isn't in the write-up, but its source document Vendor-Evaluation.pdf says…". If neither answers it, say the pathway doesn't document it.\n\n${sourcePassages}\n`
-      : ''
-  }`;
+${documentIsStable ? `PATHWAY DOCUMENT:\n${document}\n` : ''}${toolkitAssetsBlock}${perTurn ? `${PROMPT_CACHE_BREAK}${perTurn}` : ''}`;
 }
 
 // No pathway selected — grounded in the library-wide overview (every

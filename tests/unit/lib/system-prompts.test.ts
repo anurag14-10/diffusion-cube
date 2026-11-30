@@ -114,10 +114,10 @@ describe('explorerSystemPrompt', () => {
     expect(perTurn).toContain('selected from the published corpus for the user\'s latest message');
   });
 
-  it('carries the pattern, fails-when and source-document rules', () => {
+  it('carries the pattern and fails-when rules, and nothing about source documents', () => {
     expect(prompt).toContain('Call something a common pattern only when the pathway section says 2 or more pathways show it');
     expect(prompt).toContain('"fails when" condition matches the user\'s situation');
-    expect(prompt).toContain('say the answer comes from its source document, naming the file');
+    expect(prompt).not.toMatch(/source document/i);
   });
 
   it('puts the grid, progress and reasoning state in the per-turn part', () => {
@@ -347,12 +347,13 @@ describe('library prompts', () => {
     expect(prompt).not.toContain(PROMPT_CACHE_BREAK);
   });
 
-  it('libraryPathwaySystemPrompt: source passages go per-turn, with the labelling rule', () => {
-    const prompt = libraryPathwaySystemPrompt('DOC', [], '### Source document: v.pdf\nWe chose X.');
-    const [stable, perTurn] = parts(prompt);
-    expect(stable).toContain('PATHWAY DOCUMENT:\nDOC');
-    expect(perTurn).toContain('### Source document: v.pdf\nWe chose X.');
-    expect(perTurn).toContain("isn't in the pathway write-up but its source document says so, and name the file");
+  it('libraryPathwaySystemPrompt: passages chosen for the question go per-turn; source documents are never mentioned', () => {
+    const [stable, perTurn] = parts(libraryPathwaySystemPrompt('PASSAGES', [], false));
+    expect(stable).not.toContain('PASSAGES');
+    expect(perTurn).toContain('PATHWAY DOCUMENT (the parts of it that matter for the latest question):\nPASSAGES');
+    for (const prompt of [libraryPathwaySystemPrompt('DOC'), libraryPathwaySystemPrompt('DOC', [], false)]) {
+      expect(prompt).not.toMatch(/source document/i);
+    }
   });
 
   it('libraryPathwaySystemPrompt: with assets, lists them and explains the <toolkit_assets> tag', () => {

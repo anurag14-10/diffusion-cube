@@ -17,6 +17,8 @@ Object.assign(process.env, {
 beforeEach(() => {
   vi.spyOn(console, 'error').mockImplementation(() => {});
   vi.spyOn(console, 'warn').mockImplementation(() => {});
+  // lib/retrieval logs one routing line per grounded message.
+  vi.spyOn(console, 'info').mockImplementation(() => {});
 });
 
 afterEach(async () => {

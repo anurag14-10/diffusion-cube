@@ -128,3 +128,19 @@ export function storagePath(slug: string, key: string, fileName: string): string
 // Passage chunking lives in lib/text-chunks.ts (shared with publish-time
 // indexing); re-exported here for the seed script and its tests.
 export { chunkText } from '@/lib/text-chunks';
+
+// The pathway document inside a generation reply. The reply should be the
+// document alone, but the model sometimes wraps it in a ```markdown fence or
+// opens with a sentence ("Here is the pathway document:") — a 2026-11-27 run
+// lost Blue Dots that way. Returns the text from the frontmatter's opening
+// "---" (a line followed, within the block, by "title:") with any closing
+// fence removed, or null when there is no frontmatter at all.
+export function pathwayDocumentFromReply(reply: string): string | null {
+  const start = reply.search(/^---[ \t]*\n(?:(?!---)[^\n]*\n)*?title:/m);
+  if (start < 0) return null;
+  return reply
+    .slice(start)
+    .trimEnd()
+    .replace(/\n```[ \t]*$/, '')
+    .trim();
+}

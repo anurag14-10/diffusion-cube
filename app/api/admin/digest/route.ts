@@ -6,6 +6,7 @@ import { isAdmin } from '@/lib/roles';
 import { logError, withErrorHandling } from '@/lib/errors';
 import { recordAiUsage } from '@/lib/ai-usage';
 import { readStaticFile } from '@/lib/static-content';
+import { GENERATION_MODEL, GENERATION_SETTINGS } from '@/lib/models';
 import {
   DIGEST_TOOL,
   buildDigestInput,
@@ -24,7 +25,7 @@ import {
 // the service role through migration 0045's functions:
 //   claim_feedback_digest_run  → one run at a time, at most DAILY_CAP a day
 //   admin_digest_input         → the period's questions and 👎 votes
-//   one forced-tool Claude call → validateDigest (code checks every item)
+//   one record_digest tool call → validateDigest (code checks every item)
 //   finish_feedback_digest_run → saves it (only while holding the lease) and
 //                                 records how the run ended
 // Tokens are recorded in ai_usage (area 'admin') like every other call.
@@ -34,10 +35,9 @@ import {
 // The model can take a minute or two; the platform must allow this long.
 export const maxDuration = 300;
 
-// One more hardcoded model id (TD-20).
-const MODEL = 'claude-sonnet-4-6';
-// Room for four short sections; a max_tokens stop is a failed run.
-const MAX_TOKENS = 6000;
+// Room for four short sections; a max_tokens stop is a failed run. (6000 on
+// Sonnet 4.6; Sonnet 5.5's tokenizer needs ~1.45x the tokens for the same text.)
+const MAX_TOKENS = 9000;
 // Regenerations per IST day across all admins (requirement, assumption 11):
 // bounds the number of large model calls a day.
 const DAILY_CAP = 10;
@@ -109,15 +109,17 @@ async function handlePOST(req: Request) {
     let message: Anthropic.Message;
     try {
       message = await anthropic.messages.create({
-        model: MODEL,
+        ...GENERATION_SETTINGS,
         max_tokens: MAX_TOKENS,
         system: system.trim(),
         tools: [DIGEST_TOOL],
-        tool_choice: { type: 'tool', name: DIGEST_TOOL.name },
+        // Sonnet 5.5 rejects a forced tool_choice; the prompt says to use
+        // record_digest, and a reply without the call is a failed run below.
+        tool_choice: { type: 'auto' },
         messages: [{ role: 'user', content: input.text }],
       });
     } catch (err) {
-      recordAiUsage({ mode: 'digest', model: MODEL, usage: null, ok: false, userId: user.id });
+      recordAiUsage({ mode: 'digest', model: GENERATION_MODEL, usage: null, ok: false, userId: user.id });
       return await fail(err);
     }
     const usage = message.usage ?? null;
@@ -125,10 +127,10 @@ async function handlePOST(req: Request) {
     // A max_tokens stop means the tool input was cut off: a failed run.
     const tool = message.content.find((b) => b.type === 'tool_use');
     if (message.stop_reason === 'max_tokens' || !tool || tool.type !== 'tool_use') {
-      recordAiUsage({ mode: 'digest', model: MODEL, usage, ok: false, userId: user.id });
+      recordAiUsage({ mode: 'digest', model: GENERATION_MODEL, usage, ok: false, userId: user.id });
       return await fail(new Error(`digest model output unusable (stop_reason: ${message.stop_reason ?? 'none'})`));
     }
-    recordAiUsage({ mode: 'digest', model: MODEL, usage, ok: true, userId: user.id });
+    recordAiUsage({ mode: 'digest', model: GENERATION_MODEL, usage, ok: true, userId: user.id });
 
     const payload = validateDigest(tool.input, input.refs, { period, basis: input.basis });
     // The model returned items but none survived the reference checks: not a

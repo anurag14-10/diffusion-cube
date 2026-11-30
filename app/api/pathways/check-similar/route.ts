@@ -6,6 +6,7 @@ import { hasRole } from '@/lib/roles'
 
 import { logError, withErrorHandling } from '@/lib/errors'
 import { recordAiUsage } from '@/lib/ai-usage'
+import { GENERATION_MODEL, GENERATION_SETTINGS } from '@/lib/models'
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY })
 
 // Forced tool-use rather than free text — the only thing this call needs to
@@ -104,10 +105,12 @@ A "match" means the candidate is genuinely the same underlying deployment or ado
 
   try {
     const result = await anthropic.messages.create({
-      model: 'claude-sonnet-4-6',
-      max_tokens: 512,
+      ...GENERATION_SETTINGS,
+      max_tokens: 768,
       tools: [MATCH_TOOL],
-      tool_choice: { type: 'tool', name: 'report_match' },
+      // Sonnet 5.5 rejects a forced tool_choice; the prompt asks for
+      // report_match, and no tool call below is already treated as no match.
+      tool_choice: { type: 'auto' },
       messages: [{ role: 'user', content: prompt }],
     })
     recordAiUsage({ mode: 'check-similar', model: result.model, usage: result.usage, ok: true })
@@ -121,7 +124,7 @@ A "match" means the candidate is genuinely the same underlying deployment or ado
   } catch (err) {
     // Still answers "no match" so pathway creation isn't blocked, but the
     // failure is recorded like any other.
-    recordAiUsage({ mode: 'check-similar', model: 'claude-sonnet-4-6', ok: false })
+    recordAiUsage({ mode: 'check-similar', model: GENERATION_MODEL, ok: false })
     logError('api/pathways/check-similar', err, { kind: 'unexpected', path: '/api/pathways/check-similar', method: 'POST' })
     return NextResponse.json({ matchId: null })
   }

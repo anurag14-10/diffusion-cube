@@ -7,6 +7,7 @@ import { embedTexts, toPgVector } from '@/lib/embeddings';
 import { logError } from '@/lib/errors';
 import { stripProvenanceAppendix } from '@/lib/provenance';
 import { documentChunks } from '@/lib/text-chunks';
+import { EMBED_CHUNK_CHARS } from '@/lib/retrieval-budgets';
 import { sanitizeAssetFileName } from '@/lib/toolkit-assets';
 import { MAX_SOURCE_FILE_BYTES, MAX_SOURCE_TEXT_CHARS, SOURCES_BUCKET } from '@/lib/pathway-sources';
 
@@ -93,7 +94,8 @@ export async function latestVersion(pathwayId: string, admin: Admin = createAdmi
 }
 
 // What a unit's vector is computed from: its title, conditions, the questions
-// it answers and its own text. gte-small reads ~512 tokens, so keep it short.
+// it answers and its own text. gte-small reads ~512 tokens, so it is kept to
+// EMBED_CHUNK_TOKENS (lib/retrieval-budgets.ts).
 export function unitEmbeddingText(unit: Pick<ParsedUnit, 'title' | 'applies_when' | 'fails_when' | 'adopter_intents' | 'body'>): string {
   return [
     unit.title,
@@ -104,7 +106,7 @@ export function unitEmbeddingText(unit: Pick<ParsedUnit, 'title' | 'applies_when
   ]
     .filter(Boolean)
     .join('\n')
-    .slice(0, 1600);
+    .slice(0, EMBED_CHUNK_CHARS);
 }
 
 function frontmatterLine(markdown: string, key: string): string {
@@ -549,35 +551,6 @@ export async function saveContributorSource(input: SaveSourceInput, admin: Admin
     if (error?.code !== '23505') throw error ?? new Error('pathway_sources insert returned no row');
   }
   throw new Error('Could not save the document after 3 attempts.');
-}
-
-export interface SourceText {
-  id: string;
-  file_name: string;
-  text: string;
-}
-
-// The public originals of one published pathway, with their text, in upload
-// order — what lib/retrieval.ts reads when the write-up doesn't answer.
-export async function publicSourceTexts(slug: string, admin: Admin = createAdminClient()): Promise<SourceText[]> {
-  const { data: pathway, error: pErr } = await admin
-    .from('pathways')
-    .select('id')
-    .eq('slug', slug)
-    .eq('status', 'published')
-    .maybeSingle();
-  if (pErr) throw pErr;
-  if (!pathway) return [];
-  const { data, error } = await admin
-    .from('pathway_sources')
-    .select('id, file_name, extracted_text, is_public')
-    .eq('pathway_id', pathway.id)
-    .eq('is_public', true)
-    .order('source_key', { ascending: true });
-  if (error) throw error;
-  return ((data ?? []) as { id: string; file_name: string; extracted_text: string | null; is_public: boolean }[])
-    .filter((r) => r.is_public === true && (r.extracted_text ?? '').trim() !== '')
-    .map((r) => ({ id: r.id, file_name: r.file_name, text: r.extracted_text as string }));
 }
 
 // Removes a pathway's original files from storage before the pathway row is

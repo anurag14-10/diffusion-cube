@@ -11,6 +11,8 @@
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
     "seed:pathways": "vite-node --config scripts/vite-node.config.mts scripts/seed-pathways.ts --",
+    "check:coverage": "vite-node --config scripts/vite-node.config.mts scripts/check-pathway-coverage.ts --",
+    "calibrate:tokens": "vite-node --config scripts/vite-node.config.mts scripts/calibrate-token-estimate.ts --",
     "eval:answers": "vite-node --config scripts/test-harness/answer-shape-eval/vite-node.config.mts scripts/test-harness/answer-shape-eval/run.ts --"
   },
   "dependencies": {

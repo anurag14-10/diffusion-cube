@@ -46,7 +46,7 @@ describe('areaFor', () => {
 
 describe('recordAiUsage — Feedback Digest', () => {
   it("records a digest call under the 'admin' area", async () => {
-    recordAiUsage({ mode: 'digest', model: 'claude-sonnet-4-6', usage: { input_tokens: 9, output_tokens: 3 }, ok: false, userId: 'a1' });
+    recordAiUsage({ mode: 'digest', model: 'claude-sonnet-5-5', usage: { input_tokens: 9, output_tokens: 3 }, ok: false, userId: 'a1' });
     await vi.waitFor(() => expect(rows()).toHaveLength(1));
     expect(rows()[0]).toMatchObject({ area: 'admin', mode: 'digest', ok: false, input_tokens: 9, output_tokens: 3 });
   });
@@ -57,7 +57,7 @@ describe('recordAiUsage', () => {
     recordAiUsage({
       mode: 'companion',
       flow: 'contributor',
-      model: 'claude-sonnet-4-6',
+      model: 'claude-sonnet-5-5',
       usage: { input_tokens: 100, output_tokens: 50, cache_read_input_tokens: 10, cache_creation_input_tokens: 5 },
       ok: true,
       userId: 'u1',
@@ -68,7 +68,7 @@ describe('recordAiUsage', () => {
       area: 'contribute',
       mode: 'companion',
       flow: 'contributor',
-      model: 'claude-sonnet-4-6',
+      model: 'claude-sonnet-5-5',
       input_tokens: 100,
       output_tokens: 50,
       cache_read_tokens: 10,

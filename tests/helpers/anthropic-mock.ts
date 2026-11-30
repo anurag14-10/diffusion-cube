@@ -20,12 +20,15 @@ export interface FakeStreamOptions {
   error?: Error;
   failAfter?: number;
   model?: string;
+  // The message_delta's stop_reason ('end_turn' when the model finished,
+  // 'max_tokens' when it was cut off); null sends no message_delta at all.
+  stopReason?: string | null;
 }
 
 // A stream that yields each string as a text_delta, interleaved with a
 // non-text event the route must skip.
 export function fakeStream(chunks: string[], options: FakeStreamOptions = {}) {
-  const { error, failAfter = chunks.length, model = 'claude-sonnet-4-6' } = options;
+  const { error, failAfter = chunks.length, model = 'claude-sonnet-5-5', stopReason = 'end_turn' } = options;
   return {
     async *[Symbol.asyncIterator]() {
       yield { type: 'message_start', message: {} };
@@ -35,17 +38,18 @@ export function fakeStream(chunks: string[], options: FakeStreamOptions = {}) {
         yield { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: chunks[i] } };
       }
       if (error && failAfter >= chunks.length) throw error;
+      if (stopReason !== null) yield { type: 'message_delta', delta: { stop_reason: stopReason }, usage: { output_tokens: 1 } };
       yield { type: 'message_stop' };
     },
     finalMessage: async () => ({ model, usage: FAKE_USAGE, content: [{ type: 'text', text: chunks.join('') }] }),
   };
 }
 
-export function fakeTextMessage(text: string, model = 'claude-sonnet-4-6') {
+export function fakeTextMessage(text: string, model = 'claude-sonnet-5-5') {
   return { model, usage: FAKE_USAGE, content: [{ type: 'text', text }] };
 }
 
-export function fakeToolUseMessage(input: unknown, model = 'claude-sonnet-4-6') {
+export function fakeToolUseMessage(input: unknown, model = 'claude-sonnet-5-5') {
   return {
     model,
     usage: FAKE_USAGE,

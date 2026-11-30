@@ -3,6 +3,7 @@ import { EMPTY_GRID, type GridState } from '@/lib/dimensions';
 import { Message } from '@/components/ChatPanel';
 import { createClient } from '@/lib/supabase/client';
 import { GENERIC_ERROR_MESSAGE } from '@/lib/error-messages';
+import { completedPathwayDraft, PATHWAY_DRAFT_INCOMPLETE_MESSAGE } from '@/lib/pathway-draft-stream';
 import { newMessageId, type FeedbackVote } from '@/lib/message-feedback';
 import { extractTextFromFile, fileToImageBlock, getFileExtension, isImageFile } from '@/lib/extract-text';
 import { keepOriginalDocument } from '@/lib/keep-original-document';
@@ -878,6 +879,13 @@ export function useAdoptionConversation({ initial, pathwayId, onCreated, onChang
         if (done) break;
         text += decoder.decode(value, { stream: true });
       }
+
+      // Only a reply the model finished carries the completion marker; a
+      // cut-off document (max_tokens, timeout) is never saved, so it can't
+      // later be published over the live pathway.
+      const completed = completedPathwayDraft(text);
+      if (completed === null) throw new ChatRequestError(PATHWAY_DRAFT_INCOMPLETE_MESSAGE);
+      text = completed;
 
       // Section 4 without decision/fix rows, and with the shared assets'
       // links (the model never writes those) — kept across every revision.

@@ -139,9 +139,9 @@ describe('POST /api/pathways/check-similar — matching', () => {
 
     const args = anthropic.create.mock.calls[0][0];
     expect(args).toMatchObject({
-      model: 'claude-sonnet-4-6',
-      max_tokens: 512,
-      tool_choice: { type: 'tool', name: 'report_match' },
+      model: 'claude-sonnet-5-5',
+      max_tokens: 768,
+      tool_choice: { type: 'auto' },
     });
     expect(args.tools[0].name).toBe('report_match');
     expect(prompt()).toContain('- id: p1\n  title: MahaVISTAAR\n  sector: Agriculture');

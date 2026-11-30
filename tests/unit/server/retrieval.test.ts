@@ -16,16 +16,17 @@ vi.mock('@/lib/pathway-store', async (orig) => ({
   ...(await orig<typeof import('@/lib/pathway-store')>()),
   listPublished: vi.fn(),
   getPublishedDocuments: vi.fn(),
-  publicSourceTexts: vi.fn(),
 }));
 
 import { createAdminClient } from '@/lib/supabase/admin';
 import { embedTexts } from '@/lib/embeddings';
 import { recordAiUsage } from '@/lib/ai-usage';
-import { getPublishedDocuments, listPublished, publicSourceTexts, type PublishedCard, type SourceText } from '@/lib/pathway-store';
+import { getPublishedDocuments, listPublished, type PublishedCard } from '@/lib/pathway-store';
 import {
-  buildGrounding, classifyQuery, CLASSIFIER_MODEL, COVERAGE_MODEL, groupPatterns, pathwayPassages, selectSourceText, SOURCE_TEXT_BUDGET, type UnitHit,
+  buildGrounding, classifyQuery, CLASSIFIER_MODEL, groupPatterns, openPathwayGrounding, RELAX_BELOW_PATHWAYS, type UnitHit,
 } from '@/lib/retrieval';
+import { BROAD_DEEP_PATHWAYS, BROAD_UNITS_PER_PATHWAY, TOKEN_BUDGETS } from '@/lib/retrieval-budgets';
+import { estimateTokens } from '@/lib/tokens';
 
 const card = (slug: string, sector = 'Agriculture'): PublishedCard => ({
   slug, title: slug.toUpperCase(), description: '', category: '', sector, stage: '', location: '', tags: [], contributor_org: null, created_at: '2026-01-01',
@@ -44,14 +45,35 @@ const doc = (slug: string, content = `# ${slug} doc\n\n## Source Trace\n\nsecret
   slug, title: slug.toUpperCase(), content, contributor_org: 'Org', created_at: '2026-02-01T00:00:00Z',
 });
 
+// A write-up well over TOKEN_BUDGETS.specificOne: 60 lessons of ~250 tokens,
+// one of them about the telephony vendor.
+const LONG_WRITE_UP = [
+  '---\ntitle: Maha\n---',
+  '# Maha\n\nA phone advisory service for farmers.',
+  '## Section 1 — Pathway identity\n\nKey facts about the deployment.',
+  '## Section 3 — Micro-innovations\n\n### Solution',
+  ...Array.from({ length: 60 }, (_, i) =>
+    i === 41
+      ? `**${i + 1}. Choosing the telephony partner**\n- Decision: We picked Exotel as the telephony vendor after a two-week trial.\n- Why: ${'reliable calls in rural areas. '.repeat(25)}\n\n---`
+      : `**${i + 1}. Lesson ${i + 1} about field operations**\n- Decision: ${'Train the extension workers in batches. '.repeat(22)}\n\n---`
+  ),
+  '## Source Trace\n\nsecret.pdf',
+].join('\n\n');
+
 let admin: SupabaseMock;
 let units: UnitHit[] = [];
-let passages: unknown[] = [];
 let docChunks: unknown[] = [];
-let sources: SourceText[] = [];
 
 function msgs(text: string) {
   return [{ role: 'user', content: text }];
+}
+
+// Original source documents never reach a prompt: nothing reads
+// pathway_sources or searches their passages, and no source text appears.
+function expectNoOriginals(text: string) {
+  expect(text).not.toMatch(/source document|original documents/i);
+  expect(admin.rpc).not.toHaveBeenCalledWith('match_source_chunks', expect.anything());
+  expect(admin.ops('pathway_sources')).toHaveLength(0);
 }
 
 function classifierSays(input: Record<string, unknown>) {
@@ -60,18 +82,13 @@ function classifierSays(input: Record<string, unknown>) {
 
 beforeEach(() => {
   units = [];
-  passages = [];
   docChunks = [];
-  sources = [];
   admin = createSupabaseMock({
     rpc: {
       match_pathway_units: () => ({ data: units }),
-      match_source_chunks: () => ({ data: passages }),
       match_pathway_doc_chunks: () => ({ data: docChunks }),
     },
   });
-  vi.mocked(publicSourceTexts).mockReset();
-  vi.mocked(publicSourceTexts).mockImplementation(async () => sources);
   vi.mocked(createAdminClient).mockReturnValue(admin.client);
   vi.mocked(listPublished).mockResolvedValue(PUBLISHED);
   vi.mocked(getPublishedDocuments).mockImplementation(async (slugs: string[]) => slugs.map((s) => doc(s)));
@@ -102,14 +119,14 @@ describe('classifyQuery', () => {
     expect(c.slugs).toEqual([]);
   });
 
-  it('sends only the last six turns, each capped', async () => {
+  it('sends only the last six turns, each capped at TOKEN_BUDGETS.classifierTurn', async () => {
     classifierSays({ kind: 'broad', pathway_slugs: [], search_text: 'x' });
-    const long = Array.from({ length: 10 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: `turn${i} ` + 'y'.repeat(5000) }));
+    const long = Array.from({ length: 10 }, (_, i) => ({ role: i % 2 ? 'assistant' : 'user', content: `turn${i} ` + 'y '.repeat(10_000) }));
     await classifyQuery({ messages: long, surface: 'analyse', published: PUBLISHED });
     const prompt = anthropic.create.mock.calls[0][0].messages[0].content as string;
     expect(prompt).not.toContain('turn3 ');
     expect(prompt).toContain('turn4 ');
-    expect(prompt.length).toBeLessThan(6 * 2100 + 2000);
+    expect(estimateTokens(prompt)).toBeLessThan(6 * TOKEN_BUDGETS.classifierTurn + 600);
   });
 
   it.each([
@@ -129,11 +146,24 @@ describe('classifyQuery', () => {
     expect((await classifyQuery({ messages: msgs('q'), surface: 'analyse', published: PUBLISHED })).fromModel).toBe(false);
   });
 
-  it("never calls Haiku with a pathway open, for a document, or in the contributor's chat", async () => {
-    expect(await classifyQuery({ messages: msgs('q'), surface: 'explore-pathway', published: PUBLISHED, openSlug: 'maha' })).toMatchObject({ kind: 'specific', slugs: ['maha'] });
+  it("never calls Haiku for a document or in the contributor's chat", async () => {
     expect((await classifyQuery({ messages: msgs('q'), surface: 'document', published: PUBLISHED })).kind).toBe('situation');
     expect((await classifyQuery({ messages: msgs('q'), surface: 'contribute', published: PUBLISHED })).kind).toBe('situation');
     expect(anthropic.create).not.toHaveBeenCalled();
+  });
+
+  it('with a pathway open, takes only the search text and scope from Haiku and stays on that pathway', async () => {
+    classifierSays({ kind: 'broad', pathway_slugs: ['naya'], dimension: 'institution', scope: 'detail', search_text: 'who funded MahaVISTAAR' });
+    const c = await classifyQuery({ messages: msgs('who paid for it?'), surface: 'explore-pathway', published: PUBLISHED, openSlug: 'maha' });
+    expect(c).toEqual({ kind: 'specific', slugs: ['maha'], scope: 'detail', searchText: 'who funded MahaVISTAAR', fromModel: true });
+    expect(recordAiUsage).toHaveBeenCalledWith(expect.objectContaining({ mode: 'retrieval-classify', flow: 'explore' }));
+  });
+
+  it('reads the overview scope, and ignores an unknown one', async () => {
+    classifierSays({ kind: 'specific', pathway_slugs: ['maha'], scope: 'overview', search_text: 'MahaVISTAAR' });
+    expect((await classifyQuery({ messages: msgs('Give me details about mahavistar'), surface: 'analyse', published: PUBLISHED })).scope).toBe('overview');
+    classifierSays({ kind: 'specific', pathway_slugs: ['maha'], scope: 'everything', search_text: 'x' });
+    expect((await classifyQuery({ messages: msgs('q'), surface: 'analyse', published: PUBLISHED })).scope).toBeUndefined();
   });
 });
 
@@ -151,27 +181,44 @@ describe('groupPatterns', () => {
 });
 
 describe('buildGrounding', () => {
-  it("UC1 with a pathway open: its write-up without Source Trace, plus its originals when Haiku says the write-up falls short", async () => {
-    sources = [{ id: 's1', file_name: 'vendors.pdf', text: 'We chose Vendor X.' }];
+  it('UC1 by name: a write-up that fits goes whole, without Source Trace — and never its original documents', async () => {
+    classifierSays({ kind: 'specific', pathway_slugs: ['maha'], search_text: 'MahaVISTAAR telephony vendor' });
     docChunks = [{ section: 'Section 1', text: 'Section 1\nVoice line for farmers.', similarity: 0.4 }];
-    coverageSays(false);
-    const g = await buildGrounding({ surface: 'explore-pathway', messages: msgs('Which telephony vendor?'), openSlug: 'maha' });
+    const g = await buildGrounding({ surface: 'analyse', messages: msgs('Which telephony vendor did MahaVISTAAR use?') });
     expect(g.kind).toBe('specific');
-    expect(g.slugs).toEqual(['maha']);
+    expect(g.writeUps).toEqual({ maha: 'whole' });
     expect(g.text).toContain('# Pathway: maha');
     expect(g.text).toContain('Contributed by: Org');
     expect(g.text).not.toMatch(/source trace|secret\.pdf/i);
-    expect(g.text).toContain('original documents');
-    expect(g.text).toContain('### Source document: vendors.pdf\nWe chose Vendor X.');
-    // The only model call is the coverage check (no classifier on an open pathway).
+    expectNoOriginals(g.text);
+    // The classifier is the only model call — no coverage check.
     expect(anthropic.create).toHaveBeenCalledTimes(1);
-    expect(anthropic.create.mock.calls[0][0].tool_choice).toEqual({ type: 'tool', name: 'judge_coverage' });
-    expect(publicSourceTexts).toHaveBeenCalledWith('maha');
   });
 
-  it('UC1 on a pathway with no originals: no passage section', async () => {
-    const g = await buildGrounding({ surface: 'explore-pathway', messages: msgs('q'), openSlug: 'maha' });
-    expect(g.text).not.toContain('Source document');
+  it('UC1 overview ("give me details about X"): the write-up only', async () => {
+    classifierSays({ kind: 'specific', pathway_slugs: ['maha'], scope: 'overview', search_text: 'MahaVISTAAR' });
+    const g = await buildGrounding({ surface: 'analyse', messages: msgs('Give me details about mahavistar') });
+    expectNoOriginals(g.text);
+    expect(anthropic.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('UC1 for each surface: original documents never reach the grounding', async () => {
+    for (const surface of ['analyse', 'contribute', 'explore-overview', 'document'] as const) {
+      classifierSays({ kind: 'specific', pathway_slugs: ['maha'], scope: 'detail', search_text: 'telephony vendor' });
+      const g = await buildGrounding({ surface, messages: msgs('Which telephony vendor did MahaVISTAAR use?'), flow: surface === 'contribute' ? 'contributor' : null });
+      expectNoOriginals(g.text);
+    }
+  });
+
+  it('UC1 on a long write-up: the passages the question needs, not the whole document', async () => {
+    classifierSays({ kind: 'specific', pathway_slugs: ['maha'], scope: 'detail', search_text: 'telephony vendor' });
+    vi.mocked(getPublishedDocuments).mockImplementation(async (slugs: string[]) => slugs.map((s) => doc(s, LONG_WRITE_UP)));
+    const g = await buildGrounding({ surface: 'analyse', messages: msgs('Which telephony vendor?') });
+    expect(g.writeUps).toEqual({ maha: 'passages' });
+    expect(g.text).toContain('## Outline of the full write-up');
+    expect(g.text).toContain('We picked Exotel as the telephony vendor');
+    expect(estimateTokens(g.text)).toBeLessThanOrEqual(TOKEN_BUDGETS.specificOne + 200);
+    expect(estimateTokens(LONG_WRITE_UP)).toBeGreaterThan(TOKEN_BUDGETS.specificOne);
   });
 
   it('UC2: top units, each credited, from at most 8 pathways', async () => {
@@ -184,7 +231,38 @@ describe('buildGrounding', () => {
     expect(g.text).not.toContain('(p9)');
     const [name, args] = admin.rpc.mock.calls[0];
     expect(name).toBe('match_pathway_units');
-    expect(args).toMatchObject({ query_embedding: '[0.1,0.2]', query_text: 'data sharing', match_count: 30, filter_slugs: null });
+    expect(args).toMatchObject({ query_embedding: '[0.1,0.2]', query_text: 'data sharing', match_count: 40, filter_slugs: null });
+  });
+
+  it(`UC2: at most ${BROAD_UNITS_PER_PATHWAY} lessons from any one pathway, so others aren't crowded out`, async () => {
+    classifierSays({ kind: 'broad', pathway_slugs: [], search_text: 'data sharing' });
+    units = [...Array.from({ length: 12 }, (_, i) => unit('maha', i + 1)), unit('naya', 1)];
+    const g = await buildGrounding({ surface: 'explore-overview', messages: msgs('q') });
+    expect(g.text.split('(maha), Unit').length - 1).toBe(BROAD_UNITS_PER_PATHWAY);
+    expect(g.text).toContain('(naya), Unit 1');
+  });
+
+  it(`UC2: adds passages from the ${BROAD_DEEP_PATHWAYS} closest write-ups, skipping lessons already listed`, async () => {
+    classifierSays({ kind: 'broad', pathway_slugs: [], search_text: 'telephony vendor' });
+    units = [unit('maha', 1), unit('naya', 1), unit('blue-dots', 1), unit('fourth', 1)];
+    vi.mocked(getPublishedDocuments).mockImplementation(async (slugs: string[]) => slugs.map((s) => doc(s, LONG_WRITE_UP)));
+    const g = await buildGrounding({ surface: 'explore-overview', messages: msgs('Which telephony vendors did deployments use?') });
+    expect(getPublishedDocuments).toHaveBeenCalledWith(['maha', 'naya', 'blue-dots']);
+    expect(g.text).toContain("## More from the closest pathways' write-ups");
+    expect(g.text).toContain('#### From the write-up of "MAHA" (maha)');
+    expect(g.text).toContain('We picked Exotel as the telephony vendor');
+    // Write-up passages here never carry the outline / header.
+    expect(g.text).not.toContain('## Outline of the full write-up');
+    expect(g.writeUps).toEqual({ maha: 'passages', naya: 'passages', 'blue-dots': 'passages' });
+  });
+
+  it('UC2: past TOKEN_BUDGETS.broadUnits, lessons are listed by title only', async () => {
+    classifierSays({ kind: 'broad', pathway_slugs: [], search_text: 'x' });
+    const big = 'word '.repeat(4_000);
+    units = Array.from({ length: 6 }, (_, i) => unit(`p${i}`, 1, { body: big, title: `Lesson ${i}` }));
+    const g = await buildGrounding({ surface: 'explore-overview', messages: msgs('q') });
+    expect(g.text).toContain('- From "P5" (p5), Unit 1: Lesson 5');
+    expect(estimateTokens(g.text)).toBeLessThan(TOKEN_BUDGETS.broadUnits + 1_000);
   });
 
   it('UC3: pattern counts are stated from code, and one-pathway groups are marked', async () => {
@@ -228,6 +306,73 @@ describe('buildGrounding', () => {
     await expect(buildGrounding({ surface: 'analyse', messages: msgs('x') })).rejects.toMatchObject({ message: 'boom' });
   });
 
+  describe('relaxing the classifier filters', () => {
+    // First (filtered) search returns `narrow`, the unfiltered one `wide`.
+    function searchesReturn(narrow: UnitHit[], wide: UnitHit[]) {
+      type Args = { filter_stage: string | null; filter_dimension: string | null; filter_types: string[] | null };
+      admin = createSupabaseMock({
+        rpc: {
+          match_pathway_units: (args) => {
+            const a = args as Args;
+            return { data: a.filter_stage || a.filter_dimension || a.filter_types ? narrow : wide };
+          },
+        },
+      });
+      vi.mocked(createAdminClient).mockReturnValue(admin.client);
+    }
+
+    it('tops a thin filtered search up with an unfiltered one, filtered hits first', async () => {
+      classifierSays({ kind: 'broad', pathway_slugs: [], stage: 'Pilot', search_text: 'data sharing' });
+      searchesReturn([unit('maha', 1)], [unit('naya', 2), unit('maha', 1), unit('blue-dots', 3)]);
+      const g = await buildGrounding({ surface: 'explore-overview', messages: msgs('How did they share data at pilot?') });
+      expect(admin.rpc).toHaveBeenCalledTimes(2);
+      expect(admin.rpc.mock.calls[0][1]).toMatchObject({ filter_stage: 'Pilot' });
+      expect(admin.rpc.mock.calls[1][1]).toMatchObject({ filter_stage: null, filter_dimension: null, filter_types: null, query_text: 'data sharing' });
+      expect(g.slugs).toEqual(['maha', 'naya', 'blue-dots']);
+      // The duplicate unit from the unfiltered search is not repeated.
+      expect(g.text.split('(maha), Unit 1').length - 1).toBe(1);
+      // One embedding for both searches.
+      expect(embedTexts).toHaveBeenCalledTimes(1);
+    });
+
+    it(`keeps the filtered search alone when it already finds ${RELAX_BELOW_PATHWAYS}+ pathways`, async () => {
+      classifierSays({ kind: 'patterns', pathway_slugs: [], dimension: 'institution', search_text: 'x' });
+      searchesReturn([unit('maha', 1), unit('naya', 2), unit('blue-dots', 3)], [unit('other', 9)]);
+      const g = await buildGrounding({ surface: 'analyse', messages: msgs('q') });
+      expect(admin.rpc).toHaveBeenCalledTimes(1);
+      expect(g.slugs).not.toContain('other');
+    });
+
+    it('runs one search when the classifier set no filters', async () => {
+      classifierSays({ kind: 'broad', pathway_slugs: [], search_text: 'x' });
+      units = [unit('maha', 1)];
+      await buildGrounding({ surface: 'explore-overview', messages: msgs('q') });
+      expect(admin.rpc).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps the user's sector in the unfiltered search", async () => {
+      classifierSays({ kind: 'situation', pathway_slugs: [], unit_types: ['Playbook'], search_text: 'helpline' });
+      searchesReturn([], [unit('maha', 1)]);
+      const g = await buildGrounding({ surface: 'analyse', messages: msgs('We run a farmer helpline'), sector: 'agriculture' });
+      expect(admin.rpc).toHaveBeenCalledTimes(2);
+      expect(admin.rpc.mock.calls[1][1]).toMatchObject({ filter_slugs: ['maha'], filter_types: null });
+      expect(g.slugs).toEqual(['maha']);
+    });
+  });
+
+  it('logs one routing line: the classifier decision and the pathways returned', async () => {
+    classifierSays({ kind: 'broad', pathway_slugs: [], stage: 'Pilot', search_text: 'data sharing' });
+    units = [unit('maha', 1)];
+    await buildGrounding({ surface: 'explore-overview', messages: msgs('q'), flow: 'explore' });
+    const lines = vi.mocked(console.info).mock.calls.filter((c) => c[0] === '[retrieval] routed');
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0][1] as string)).toEqual({
+      surface: 'explore-overview', flow: 'explore', open_slug: null, kind: 'broad', from_model: true, named_slugs: [],
+      dimension: null, stage: 'Pilot', unit_types: [], scope: null, search_text: 'data sharing',
+      filtered_pathways: 1, relaxed: true, result_slugs: ['maha'], write_ups: { maha: 'passages' }, grounding_tokens: expect.any(Number),
+    });
+  });
+
   it('says so when nothing is published yet, without calling Haiku', async () => {
     vi.mocked(listPublished).mockResolvedValue([]);
     const g = await buildGrounding({ surface: 'analyse', messages: msgs('x') });
@@ -236,118 +381,46 @@ describe('buildGrounding', () => {
   });
 });
 
-function coverageSays(answered: boolean) {
-  anthropic.create.mockResolvedValue(fakeToolUseMessage({ answered }, COVERAGE_MODEL));
-}
+describe('openPathwayGrounding (library chat with a pathway open)', () => {
+  const asDoc = (content: string) => ({ slug: 'maha', title: 'MAHA', content, contributor_org: 'Org', created_at: '2026-02-01T00:00:00Z' });
 
-describe('pathwayPassages', () => {
-  const VENDORS: SourceText = { id: 's1', file_name: 'vendors.pdf', text: 'We chose Vendor X for telephony.' };
-
-  it("is '' without a question, and never calls Haiku when the pathway has no originals", async () => {
-    sources = [VENDORS];
-    expect(await pathwayPassages('maha', '')).toBe('');
-    sources = [];
-    expect(await pathwayPassages('maha', 'Which vendor?')).toBe('');
+  it('a write-up that fits goes whole and cacheable, with no model, embedding or originals lookup', async () => {
+    docChunks = [{ section: 'S', text: 'S\nVoice line.', similarity: 0.4 }];
+    const g = await openPathwayGrounding({ doc: asDoc('# maha doc\n\nShort write-up.\n\n## Source Trace\n\nsecret.pdf'), messages: msgs('Which telephony vendor?') });
+    expect(Object.keys(g).sort()).toEqual(['stable', 'writeUp']);
+    expect(g.stable).toBe(true);
+    expect(g.writeUp).toContain('Short write-up.');
+    expect(g.writeUp).toContain('First published: 2026-02-01');
+    expect(g.writeUp).not.toMatch(/source trace|secret\.pdf/i);
+    expectNoOriginals(g.writeUp);
     expect(anthropic.create).not.toHaveBeenCalled();
     expect(embedTexts).not.toHaveBeenCalled();
   });
 
-  it("adds nothing when Haiku says the nearest write-up passages answer the question", async () => {
-    sources = [VENDORS];
-    docChunks = [{ section: 'Section 3', text: 'Section 3\nThey picked Vendor X.', similarity: 0.8 }];
-    coverageSays(true);
-    expect(await pathwayPassages('maha', 'Which vendor?', 'explore')).toBe('');
-    expect(admin.rpc).toHaveBeenCalledWith('match_pathway_doc_chunks', { query_embedding: '[0.1,0.2]', pathway_slug: 'maha', match_count: 5 });
-    const req = anthropic.create.mock.calls[0][0];
-    expect(req.model).toBe('claude-haiku-5-5');
-    expect(req.messages[0].content).toContain('Which vendor?');
-    expect(req.messages[0].content).toContain('They picked Vendor X.');
-    expect(anthropic.create.mock.calls[0][1]).toEqual({ maxRetries: 2 });
-    expect(recordAiUsage).toHaveBeenCalledWith(expect.objectContaining({ mode: 'retrieval-coverage', flow: 'explore', ok: true }));
-  });
-
-  it('adds the whole original text, unembedded, when Haiku says the write-up falls short', async () => {
-    sources = [VENDORS, { id: 's2', file_name: 'notes.md', text: 'Budget was small.' }];
-    docChunks = [{ section: 'Section 1', text: 'Section 1\nAbout the pilot.', similarity: 0.3 }];
-    coverageSays(false);
-    expect(await pathwayPassages('maha', 'Which vendor?')).toBe(
-      '### Source document: vendors.pdf\nWe chose Vendor X for telephony.\n\n### Source document: notes.md\nBudget was small.'
+  it('a long write-up: Haiku rewrites the follow-up and the passages it needs go per-turn', async () => {
+    anthropic.create.mockResolvedValueOnce(
+      fakeToolUseMessage({ kind: 'specific', pathway_slugs: ['maha'], scope: 'detail', search_text: 'MahaVISTAAR telephony vendor' }, CLASSIFIER_MODEL)
     );
-    // Only the question is embedded — never the originals.
-    expect(vi.mocked(embedTexts).mock.calls).toEqual([[['Which vendor?']]]);
+    const g = await openPathwayGrounding({
+      doc: asDoc(LONG_WRITE_UP),
+      messages: [{ role: 'user', content: 'How does it work?' }, { role: 'assistant', content: 'It is a phone line.' }, { role: 'user', content: 'and who supplied the phone side?' }],
+    });
+    expect(g.stable).toBe(false);
+    expect(g.writeUp).toContain('We picked Exotel as the telephony vendor');
+    expect(g.writeUp).toContain('## Outline of the full write-up');
+    expectNoOriginals(g.writeUp);
+    // The rewritten search text is what got embedded and searched.
+    expect(vi.mocked(embedTexts).mock.calls).toEqual([[['MahaVISTAAR telephony vendor']]]);
+    expect(admin.rpc).toHaveBeenCalledWith('match_pathway_doc_chunks', expect.objectContaining({ pathway_slug: 'maha', match_count: 30 }));
+    // The classifier is the only model call — no coverage check.
+    expect(anthropic.create).toHaveBeenCalledTimes(1);
   });
 
-  it('adds the originals without asking Haiku when the write-up has no indexed passages (or embedding is down)', async () => {
-    sources = [VENDORS];
-    vi.mocked(embedTexts).mockRejectedValue(new Error('down'));
-    expect(await pathwayPassages('maha', 'Which vendor?')).toContain('We chose Vendor X');
+  it('the opening turn of a long write-up: an overview, with no model or embedding call', async () => {
+    const g = await openPathwayGrounding({ doc: asDoc(LONG_WRITE_UP), messages: [] });
+    expect(g.stable).toBe(false);
+    expect(g.writeUp).toContain('an overview, not the whole write-up');
     expect(anthropic.create).not.toHaveBeenCalled();
-  });
-
-  it('adds the originals when the coverage check fails, and records the failure', async () => {
-    sources = [VENDORS];
-    docChunks = [{ section: 'S', text: 'S\nx', similarity: 0.5 }];
-    anthropic.create.mockRejectedValue(new Error('overloaded'));
-    expect(await pathwayPassages('maha', 'Which vendor?')).toContain('We chose Vendor X');
-    expect(recordAiUsage).toHaveBeenCalledWith(expect.objectContaining({ mode: 'retrieval-coverage', ok: false }));
-  });
-
-  it('uses seeded embedded passages first when the originals are over the budget', async () => {
-    sources = [{ id: 's1', file_name: 'big.pdf', text: 'filler words here. '.repeat(SOURCE_TEXT_BUDGET / 10) }];
-    docChunks = [{ section: 'S', text: 'S\nx', similarity: 0.5 }];
-    passages = [
-      { source_key: 'src-01', file_name: 'big.pdf', chunk_index: 7, text: 'The vendor was Vendor X.', is_public: true },
-      { source_key: 'src-02', file_name: 'private.pdf', chunk_index: 0, text: 'PRIVATE', is_public: false },
-    ];
-    coverageSays(false);
-    const text = await pathwayPassages('maha', 'Which vendor?');
-    expect(text).toContain('### Source document: big.pdf (excerpts)');
-    expect(text).toContain('The vendor was Vendor X.');
-    expect(text).not.toContain('PRIVATE');
-    expect(text.length).toBeLessThan(SOURCE_TEXT_BUDGET + 500);
-  });
-});
-
-describe('selectSourceText', () => {
-  it('keeps whole documents that fit the budget', () => {
-    expect(selectSourceText([{ id: 'a', file_name: 'a.txt', text: ' A text ' }], 'q', [], 100)).toBe('### Source document: a.txt\nA text');
-  });
-
-  it('past the budget, keeps the passages sharing the most words with the question, in document order', () => {
-    // ~1,500-character paragraphs, so each passage is about one paragraph
-    // (plus chunkText's 200-character overlap from the one before).
-    const filler = (w: string) => `${w} `.repeat(Math.ceil(1450 / (w.length + 1))).trim() + '.';
-    const text = [
-      filler('alpha'),
-      `The telephony vendor was Vendor X. ${filler('gamma')}`,
-      filler('beta'),
-      `Vendor contract signed in March. ${filler('delta')}`,
-    ].join('\n\n');
-    const out = selectSourceText([{ id: 'a', file_name: 'a.pdf', text }], 'Which telephony vendor?', [], 3500);
-    const count = (w: string) => out.split(w).length - 1;
-    expect(out.startsWith('### Source document: a.pdf (excerpts)')).toBe(true);
-    expect(out).toContain('The telephony vendor was Vendor X.');
-    expect(out).toContain('Vendor contract signed in March.');
-    // The alpha and beta passages aren't picked (242 and 262 words); only
-    // the neighbouring passages' leading text carries a few in.
-    expect(count('alpha')).toBeLessThan(45);
-    expect(count('beta')).toBeLessThan(100);
-    // Document order, with a gap marker between the two excerpts.
-    expect(out.indexOf('telephony vendor')).toBeLessThan(out.indexOf('[…]'));
-    expect(out.indexOf('[…]')).toBeLessThan(out.indexOf('Vendor contract'));
-  });
-
-  it('falls back to each document\'s opening passages, in turn, when nothing over the budget matches the question', () => {
-    const para = (w: string) => `${w} `.repeat(Math.ceil(1450 / (w.length + 1))).trim() + '.';
-    const a = { id: 'a', file_name: 'a.pdf', text: [para('alpha'), para('beta')].join('\n\n') };
-    const b = { id: 'b', file_name: 'b.pdf', text: [para('gamma'), para('delta')].join('\n\n') };
-    const out = selectSourceText([a, b], 'Who paid for it?', [], 3200);
-    expect(out).toContain('### Source document: a.pdf (opening excerpts)\nalpha');
-    expect(out).toContain('### Source document: b.pdf (opening excerpts)\ngamma');
-    expect(out.length).toBeLessThan(3200 + 200);
-  });
-
-  it("is '' only when not even one passage fits the budget", () => {
-    expect(selectSourceText([{ id: 'a', file_name: 'a.pdf', text: 'x'.repeat(200) }], 'vendor', [], 100)).toBe('');
+    expect(embedTexts).not.toHaveBeenCalled();
   });
 });

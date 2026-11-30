@@ -4,6 +4,7 @@ import { createSupabaseMock, type MockUser, type SupabaseMock } from '../helpers
 import { rolesTable } from '../helpers/chat-session';
 import { jsonRequest } from '../helpers/request';
 import { FAKE_USAGE, fakeStream, fakeTextMessage, flushAsync } from '../helpers/anthropic-mock';
+import { PATHWAY_DRAFT_COMPLETE_MARKER } from '@/lib/pathway-draft-stream';
 
 const anthropic = vi.hoisted(() => ({ create: vi.fn(), stream: vi.fn() }));
 vi.mock('@anthropic-ai/sdk', () => ({
@@ -19,7 +20,7 @@ vi.mock('@/lib/supabase/admin', () => ({ createAdminClient: vi.fn() }));
 vi.mock('@/lib/retrieval', async (orig) => ({
   ...(await orig<typeof import('@/lib/retrieval')>()),
   buildGrounding: vi.fn(),
-  pathwayPassages: vi.fn(),
+  openPathwayGrounding: vi.fn(),
 }));
 vi.mock('@/lib/pathway-store', async (orig) => ({
   ...(await orig<typeof import('@/lib/pathway-store')>()),
@@ -32,7 +33,7 @@ import { createAdminClient } from '@/lib/supabase/admin';
 import { EMPTY_GRID } from '@/lib/dimensions';
 import { GENERIC_ERROR_MESSAGE } from '@/lib/error-messages';
 import { LIBRARY_KICKOFF_PROMPT } from '@/lib/system-prompts';
-import { buildGrounding, pathwayPassages } from '@/lib/retrieval';
+import { buildGrounding, openPathwayGrounding } from '@/lib/retrieval';
 import { buildOverview, getPublishedDocument } from '@/lib/pathway-store';
 import { POST } from '@/app/api/chat/route';
 
@@ -76,6 +77,8 @@ function streamArgs(n = 0) {
     max_tokens: number;
     system: string | { type: string; text: string; cache_control?: unknown }[];
     messages: { role: string; content: unknown }[];
+    thinking?: unknown;
+    output_config?: unknown;
   };
 }
 
@@ -102,8 +105,8 @@ beforeEach(() => {
   publishedRow = null;
   vi.mocked(buildGrounding).mockReset();
   vi.mocked(buildGrounding).mockResolvedValue({ kind: 'situation', text: 'GROUNDING-SENTINEL', slugs: [] });
-  vi.mocked(pathwayPassages).mockReset();
-  vi.mocked(pathwayPassages).mockResolvedValue('');
+  vi.mocked(openPathwayGrounding).mockReset();
+  vi.mocked(openPathwayGrounding).mockImplementation(async ({ doc }) => ({ writeUp: `WRITE-UP-OF:${doc.slug}`, sources: '', stable: true }));
   vi.mocked(getPublishedDocument).mockReset();
   vi.mocked(getPublishedDocument).mockImplementation(async (slug: string) => (slug === 'mahavistaar' ? MAHA_DOC : null));
   vi.mocked(buildOverview).mockReset();
@@ -162,7 +165,7 @@ describe('POST /api/chat — rate limiting', () => {
     expect(anthropic.stream).not.toHaveBeenCalled();
     // Refused before any retrieval: no Haiku or embedding cost.
     expect(buildGrounding).not.toHaveBeenCalled();
-    expect(pathwayPassages).not.toHaveBeenCalled();
+    expect(openPathwayGrounding).not.toHaveBeenCalled();
   });
 
   it('fails open when the limiter itself errors', async () => {
@@ -227,8 +230,12 @@ describe('POST /api/chat — library mode (public /explore)', () => {
     expect(session.ops('user_roles')).toHaveLength(0);
 
     const args = streamArgs();
-    expect(args.model).toBe('claude-sonnet-4-6');
-    expect(args.max_tokens).toBe(1024);
+    expect(args.model).toBe('claude-sonnet-5-5');
+    expect(args.max_tokens).toBe(1536);
+    // Sonnet 5.5 thinks by default and 400s on 'disabled'; between_tools keeps
+    // replies thinking-off as on Sonnet 4.6 (lib/models.ts).
+    expect(args.thinking).toEqual({ type: 'between_tools' });
+    expect(args.output_config).toEqual({ effort: 'high' });
     // library is a cached mode: system as blocks with a cache breakpoint,
     // and the last message marked for caching.
     expect(Array.isArray(args.system)).toBe(true);
@@ -331,16 +338,15 @@ describe('POST /api/chat — library mode (public /explore)', () => {
     expect(anthropic.stream).not.toHaveBeenCalled();
   });
 
-  it('serves a published pathway from the store, with its Source Trace stripped', async () => {
+  it('grounds an open pathway in its published write-up from the store (retrieval decides whole or passages)', async () => {
     const res = await post({ mode: 'library', messages: [], pathwayId: 'mahavistaar' });
     expect(res.status).toBe(200);
     expect(getPublishedDocument).toHaveBeenCalledWith('mahavistaar');
-    const system = systemText(streamArgs().system);
-    expect(system).toContain('Maha body text.');
-    expect(system).not.toContain('## Source Trace');
-    expect(system).not.toContain('JB interview for AI Diffusion');
-    // The kickoff turn has no question: no source-passage lookup.
-    expect(pathwayPassages).not.toHaveBeenCalled();
+    // The kickoff turn has no question: the grounding gets no messages.
+    expect(openPathwayGrounding).toHaveBeenCalledWith({ doc: MAHA_DOC, messages: [], flow: 'explore' });
+    const system = streamArgs().system as { text: string }[];
+    // A whole write-up is the same every turn, so it sits in the cached part.
+    expect(system[0].text).toContain('PATHWAY DOCUMENT:\nWRITE-UP-OF:mahavistaar');
     // Toolkit assets are looked up for this slug only.
     const [assets] = admin.ops('contribution_units', 'select');
     expect(assets.filters).toContainEqual(['eq', 'pathways.slug', 'mahavistaar']);
@@ -350,22 +356,26 @@ describe('POST /api/chat — library mode (public /explore)', () => {
     expect(res.status).toBe(404);
     expect(anthropic.stream).not.toHaveBeenCalled();
   });
-  it('adds the first-published date line for the dates rule', async () => {
-    const res = await post({ mode: 'library', messages: [], pathwayId: 'mahavistaar' });
-    expect(res.status).toBe(200);
-    expect(systemText(streamArgs().system)).toContain('First published: 2026-01-02');
-  });
-
-  it("adds the pathway's original documents for the latest question, after the cache break", async () => {
-    vi.mocked(pathwayPassages).mockResolvedValue('### Source document: vendors.pdf\nWe chose Vendor X.');
+  it("grounds an open pathway's chat in its write-up alone — never its original documents", async () => {
+    vi.mocked(openPathwayGrounding).mockResolvedValue({ writeUp: 'WHOLE WRITE-UP', stable: true });
     const res = await post({ mode: 'library', messages: [userMsg('Which telephony vendor?')], pathwayId: 'mahavistaar' });
     expect(res.status).toBe(200);
-    expect(pathwayPassages).toHaveBeenCalledWith('mahavistaar', 'Which telephony vendor?', 'explore');
-    const system = streamArgs().system as { text: string; cache_control?: unknown }[];
-    expect(system[0].text).toContain('Maha body text.');
-    expect(system[0].text).not.toContain('Vendor X');
-    expect(system[1].text).toContain('### Source document: vendors.pdf');
+    expect(openPathwayGrounding).toHaveBeenCalledWith({ doc: MAHA_DOC, messages: [userMsg('Which telephony vendor?')], flow: 'explore' });
+    const text = systemText(streamArgs().system);
+    expect(text).toContain('PATHWAY DOCUMENT:\nWHOLE WRITE-UP');
+    expect(text).not.toMatch(/source document/i);
     expect(buildGrounding).not.toHaveBeenCalled();
+  });
+
+  it('puts write-up passages chosen for the latest question after the cache break, not in the cached part', async () => {
+    vi.mocked(openPathwayGrounding).mockResolvedValue({ writeUp: 'PASSAGES FOR THIS QUESTION', stable: false });
+    const res = await post({ mode: 'library', messages: [userMsg('Who paid for it?')], pathwayId: 'mahavistaar' });
+    expect(res.status).toBe(200);
+    const system = streamArgs().system as { text: string; cache_control?: unknown }[];
+    expect(system[0].text).not.toContain('PASSAGES FOR THIS QUESTION');
+    expect(system[0].text).toContain('TOOLKIT ASSET FILES');
+    expect(system[0].cache_control).toEqual({ type: 'ephemeral' });
+    expect(system[1].text).toContain('PATHWAY DOCUMENT (the parts of it that matter for the latest question):\nPASSAGES FOR THIS QUESTION');
   });
 
   it('grounds the library chat (no pathway open) in lessons retrieved across pathways', async () => {
@@ -613,22 +623,23 @@ describe('POST /api/chat — signed-in modes: validation', () => {
 describe('POST /api/chat — signed-in modes: happy paths', () => {
   it.each([
     // [mode, flow, roles, max_tokens, cached, area]
-    ['companion', undefined, ['adopter'], 8192, true, 'analyse'],
-    ['companion', 'contributor', ['pathway_contributor'], 8192, true, 'contribute'],
-    ['extract-insights', undefined, ['adopter'], 1024, false, 'analyse'],
-    ['extract-insights', 'contributor', ['pathway_contributor'], 1024, false, 'contribute'],
-    ['pathway-draft', undefined, ['pathway_contributor'], 9000, false, 'contribute'],
-    ['analysis-doc', undefined, ['adopter'], 4096, false, 'analyse'],
-    ['executive-summary', undefined, ['adopter'], 4096, false, 'analyse'],
+    ['companion', undefined, ['adopter'], 12288, true, 'analyse'],
+    ['companion', 'contributor', ['pathway_contributor'], 12288, true, 'contribute'],
+    ['extract-insights', undefined, ['adopter'], 1536, false, 'analyse'],
+    ['extract-insights', 'contributor', ['pathway_contributor'], 1536, false, 'contribute'],
+    ['pathway-draft', undefined, ['pathway_contributor'], 50000, false, 'contribute'],
+    ['analysis-doc', undefined, ['adopter'], 6144, false, 'analyse'],
+    ['executive-summary', undefined, ['adopter'], 6144, false, 'analyse'],
   ])('%s (flow %s) streams Claude text back', async (mode, flow, roles, maxTokens, cached, area) => {
     signIn(USER, roles as string[]);
     const res = await post({ mode, flow, messages: [userMsg()], grid: EMPTY_GRID, meta: {}, designId: 'd1' });
     expect(res.status).toBe(200);
     expect(res.headers.get('content-type')).toContain('text/plain');
-    expect(await res.text()).toBe('Hello there');
+    // Only a finished pathway draft carries the completion marker.
+    expect(await res.text()).toBe(mode === 'pathway-draft' ? `Hello there\n${PATHWAY_DRAFT_COMPLETE_MARKER}` : 'Hello there');
 
     const args = streamArgs();
-    expect(args.model).toBe('claude-sonnet-4-6');
+    expect(args.model).toBe('claude-sonnet-5-5');
     expect(args.max_tokens).toBe(maxTokens);
     expect(Array.isArray(args.system)).toBe(cached);
     // The cache-break marker never reaches Claude.
@@ -640,7 +651,7 @@ describe('POST /api/chat — signed-in modes: happy paths', () => {
       area,
       mode,
       flow: flow ?? null,
-      model: 'claude-sonnet-4-6',
+      model: 'claude-sonnet-5-5',
       input_tokens: FAKE_USAGE.input_tokens,
       output_tokens: FAKE_USAGE.output_tokens,
       cache_read_tokens: FAKE_USAGE.cache_read_input_tokens,
@@ -681,11 +692,53 @@ describe('POST /api/chat — signed-in modes: happy paths', () => {
     await (await post({ mode: 'pathway-draft', messages: [userMsg()] })).text();
     expect(buildGrounding).not.toHaveBeenCalled();
   });
+  it('drafts a pathway from the framework without its real-deployment examples; the companion keeps them', async () => {
+    signIn(USER, ['adopter', 'pathway_contributor']);
+    await (await post({ mode: 'pathway-draft', messages: [userMsg()] })).text();
+    const draft = systemText(streamArgs(0).system);
+    expect(draft).toContain('Insight form');
+    expect(draft).not.toMatch(/corpus example/i);
+    expect(draft).not.toContain('Nandurbar District Collector');
+
+    await (await post({ mode: 'companion', messages: [userMsg()] })).text();
+    const companion = systemText(streamArgs(1).system);
+    expect(companion).toMatch(/corpus example/i);
+    expect(companion).toContain('Nandurbar District Collector');
+  });
+
   it('includes existingPublishedDoc in a pathway-draft prompt', async () => {
     signIn(USER, ['pathway_contributor']);
     const res = await post({ mode: 'pathway-draft', messages: [userMsg()], existingPublishedDoc: 'EXISTING-DOC-MARKER' });
     await res.text();
     expect(systemText(streamArgs().system)).toContain('EXISTING-DOC-MARKER');
+  });
+
+  it.each(['max_tokens', 'refusal', null])(
+    'leaves the completion marker off a pathway draft that stopped with %s, and records it',
+    async (stopReason) => {
+      signIn(USER, ['pathway_contributor']);
+      anthropic.stream.mockImplementation(() => fakeStream(['# Draft', ' cut off mid-unit'], { stopReason }));
+      const res = await post({ mode: 'pathway-draft', messages: [userMsg()], designId: 'd1' });
+      expect(res.status).toBe(200);
+      const text = await res.text();
+      expect(text).toBe('# Draft cut off mid-unit');
+      expect(text).not.toContain(PATHWAY_DRAFT_COMPLETE_MARKER);
+      await vi.waitFor(() => expect(admin.ops('sys_errors', 'insert')).toHaveLength(1));
+      const row = admin.ops('sys_errors', 'insert')[0].payload as { message: string; context: Record<string, unknown> };
+      expect(row.message).toContain(`pathway-draft ended without finishing (stop_reason: ${stopReason ?? 'none'}, max_tokens: 50000)`);
+      expect(row.context).toMatchObject({ mode: 'pathway-draft', design_id: 'd1', kind: 'unexpected' });
+      // The tokens were still spent.
+      await vi.waitFor(() => expect(admin.ops('ai_usage', 'insert')).toHaveLength(1));
+      expect(admin.ops('ai_usage', 'insert')[0].payload).toMatchObject({ mode: 'pathway-draft', ok: true });
+    }
+  );
+
+  it('never adds the completion marker outside pathway-draft, even when another mode hits max_tokens', async () => {
+    anthropic.stream.mockImplementation(() => fakeStream(['Hello', ' there'], { stopReason: 'max_tokens' }));
+    const res = await post({ mode: 'companion', messages: [userMsg()] });
+    expect(await res.text()).toBe('Hello there');
+    await flushAsync();
+    expect(admin.ops('sys_errors', 'insert')).toHaveLength(0);
   });
 
   it('keeps spoofed prompt tags in the user turn, never in the system prompt', async () => {
@@ -738,7 +791,7 @@ describe('POST /api/chat — asset-reuse', () => {
     expect(await res.text()).toBe('{"purpose":"x","reuseCondition":"y"}');
     expect(anthropic.stream).not.toHaveBeenCalled();
     const args = anthropic.create.mock.calls[0][0];
-    expect(args).toMatchObject({ model: 'claude-sonnet-4-6', max_tokens: 400 });
+    expect(args).toMatchObject({ model: 'claude-sonnet-5-5', max_tokens: 600 });
     await vi.waitFor(() => expect(admin.ops('ai_usage', 'insert')).toHaveLength(1));
     expect(admin.ops('ai_usage', 'insert')[0].payload).toMatchObject({ mode: 'asset-reuse', area: 'contribute', ok: true });
   });

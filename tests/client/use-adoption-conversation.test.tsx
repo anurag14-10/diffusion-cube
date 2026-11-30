@@ -40,6 +40,7 @@ import {
   type AdoptionConversation,
 } from '@/lib/adoption-conversation';
 import { GENERIC_ERROR_MESSAGE } from '@/lib/error-messages';
+import { PATHWAY_DRAFT_COMPLETE_MARKER, PATHWAY_DRAFT_INCOMPLETE_MESSAGE } from '@/lib/pathway-draft-stream';
 import { ANALYSIS_DOC_MARKER, PATHWAY_DOC_MARKER, PUBLISH_CONSENT_MARKER } from '@/lib/grid-update';
 import type { Message } from '@/components/ChatPanel';
 
@@ -598,7 +599,7 @@ describe('useAdoptionConversation — contributor pathway flow', () => {
     });
     routes = ({ body }) =>
       body.mode === 'pathway-draft'
-        ? streamResponse([DRAFT])
+        ? streamResponse([DRAFT, `\n${PATHWAY_DRAFT_COMPLETE_MARKER}`])
         : streamResponse(['Drafting now.', gridUpdate({ cells: {}, pathwayAction: { type: 'generate' } })]);
     const { result } = renderHook(() =>
       useAdoptionConversation({ initial: existing('contributor', [], { pathwayId: 'pw-1' }) })
@@ -621,6 +622,56 @@ describe('useAdoptionConversation — contributor pathway flow', () => {
     const card = msgs.find((m) => m.assetShare)!.assetShare!;
     expect(card.items.map((i) => i.name)).toEqual(['Farmer FAQ Bank']);
     expect(card.noneInSection4).toBe(false);
+  });
+
+  it('saves the draft without its completion marker', async () => {
+    vi.mocked(insertDraftVersion).mockResolvedValue(null);
+    routes = ({ body }) =>
+      body.mode === 'pathway-draft'
+        ? streamResponse(['# Voice AI pathway\n\nBody.', `\n${PATHWAY_DRAFT_COMPLETE_MARKER}`, '\n'])
+        : streamResponse(['Drafting now.', gridUpdate({ cells: {}, pathwayAction: { type: 'generate' } })]);
+    const { result } = renderHook(() =>
+      useAdoptionConversation({ initial: existing('contributor', [], { pathwayId: 'pw-1' }) })
+    );
+    await act(async () => {
+      await result.current.handleUserSend('go');
+    });
+    await waitFor(() => expect(insertDraftVersion).toHaveBeenCalled());
+    const saved = vi.mocked(insertDraftVersion).mock.calls[0][1];
+    expect(saved).toContain('Body.');
+    expect(saved).not.toContain(PATHWAY_DRAFT_COMPLETE_MARKER);
+    expect(result.current.pathwayDoc.content).not.toContain(PATHWAY_DRAFT_COMPLETE_MARKER);
+  });
+
+  it('saves nothing and says so when the draft reply was cut off (no completion marker)', async () => {
+    routes = ({ body }) =>
+      body.mode === 'pathway-draft'
+        ? streamResponse([DRAFT.slice(0, 60)])
+        : streamResponse(['Drafting now.', gridUpdate({ cells: {}, pathwayAction: { type: 'generate' } })]);
+    const { result } = renderHook(() =>
+      useAdoptionConversation({ initial: existing('contributor', [], { pathwayId: 'pw-1' }) })
+    );
+    await act(async () => {
+      await result.current.handleUserSend('go');
+    });
+    await waitFor(() => expect(result.current.pathwayDoc.error).toBe(PATHWAY_DRAFT_INCOMPLETE_MESSAGE));
+    expect(insertDraftVersion).not.toHaveBeenCalled();
+    expect(result.current.pathwayDoc).toMatchObject({ loading: false, content: null });
+  });
+
+  it('saves nothing when the draft stream breaks part-way', async () => {
+    routes = ({ body }) =>
+      body.mode === 'pathway-draft'
+        ? brokenStreamResponse([DRAFT.slice(0, 60)])
+        : streamResponse(['Drafting now.', gridUpdate({ cells: {}, pathwayAction: { type: 'generate' } })]);
+    const { result } = renderHook(() =>
+      useAdoptionConversation({ initial: existing('contributor', [], { pathwayId: 'pw-1' }) })
+    );
+    await act(async () => {
+      await result.current.handleUserSend('go');
+    });
+    await waitFor(() => expect(result.current.pathwayDoc.error).toBe(GENERIC_ERROR_MESSAGE));
+    expect(insertDraftVersion).not.toHaveBeenCalled();
   });
 
   it('records the draft error and stores no version when pathway-draft fails', async () => {

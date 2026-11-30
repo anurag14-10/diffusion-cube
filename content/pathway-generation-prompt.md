@@ -36,23 +36,45 @@ Then read all raw pathway material closely. Produce a single clean pathway markd
 
 The word "Framework" (or any reference to it, or to this prompt, as a process) must never appear in Sections 0–6.
 
+## What counts as source material
+
+Only the raw pathway material attached to this request (and, when drafting from a conversation, that conversation and its uploads) is a source of fact. The Framework gives structure only — dimensions, questions, insight forms, unit types. If an example of a real deployment reaches you anywhere else — in the Framework, in this prompt, or in a pathway you are updating that the material doesn't support — treat it as an illustration, never as source material, **even when it names this deployment**. Never copy a number, event, quote, demo or outcome into the document unless the raw material states it. If you know of a fact about this deployment that the raw material does not state, leave it out and, in full source conversion, record it in the Source Trace appendix as excluded.
+
+## Coverage modes
+
+The document is written in one of two modes. The instructions that come with the raw material say which; when they don't, use **conversation draft**.
+
+- **Conversation draft** (default — drafting from an Adoption Companion conversation). Keep the document compact: at most 8 micro-innovations and at most 8 gaps, choosing those most transferable, with field lengths as given below.
+- **Full source conversion** (the instructions say "Coverage mode: full source conversion" — turning curated source documents into a corpus pathway). The goal is a document complete enough that nobody needs to reopen the source files. There is no unit cap and no gap cap:
+  - One unit per distinct reusable lesson in the source. Merge only true duplicates (classification rule 13); never drop a distinct lesson to keep the document short.
+  - Every adopter-specific callout, Do/Don't line, "for the next adopter" box and checklist in the source lands somewhere — in a unit's optional fields (see Section 3), in Section 0, or in Section 1's Key facts.
+  - Every number and named fact in the source appears in Sections 0–6, or is listed in the Source Trace appendix with the reason it was left out.
+  - Every open question or information gap the source itself lists becomes a Section 2 open question.
+  - The Source Trace appendix carries the extra contributor-only lists described in its section below.
+
 ## Generation-specific rules
 
 These rules govern how to write each section correctly. They assume you already have the Framework's Section 0–6 definitions and the Source Trace appendix row in front of you — they don't repeat what each section is for, only the execution details an LLM needs that aren't naturally expressed as a structural definition.
 
 ### Section 1 — Pathway identity
 
-Populate every field the Framework's identity table defines, including the impact/cost/effort/reuse fields (scale achieved, cost anchor, build effort, known downstream adopters, scope/does-not-transfer-when). Tag each of these with an as-of date where the source material gives one. Where the source doesn't support a field, write "Not documented in the source" rather than leaving it blank or inventing a plausible number.
+Populate every field the Framework's identity table defines, including the impact/cost/effort/reuse fields (scale achieved, cost anchor, build effort, known downstream adopters, scope/does-not-transfer-when). Tag each of these with an as-of date where the source material gives one. Where the source doesn't support a field, write "Not documented in the source" rather than leaving it blank or inventing a plausible number. Never infer a date the source doesn't state (e.g. a build start year).
+
+Optionally follow the identity table with a `### Key facts` table (`| Fact | Value | As of |`) for standalone figures and named facts about the deployment as a whole — helpline numbers, staffing ratios, query volumes, cost composition, model names, data sources. This is where classification rule 9 sends a benchmark that has no decision behind it. In full source conversion, include it whenever the source has such figures.
+
+### Section 0 — Reading guide (additional rule)
+
+When the source gives stage-by-stage guidance — where to start at each stage, or what must be true before moving on — include it in Section 0 as a table (`| Your stage | Start with | You're ready to move on when |`), pointing to unit numbers, with the source's own exit criteria. Never write the words "source trace" anywhere before the appendix: the app treats the first mention of that phrase as the start of the appendix when it reads source rows.
 
 ### Section 2 — Coverage grid and gaps
 
 Density counts (●●● / ●● / ● / ○) are driven only by each unit's Stage (origin) — never by its "Also relevant at" tag (see below). This keeps gap-detection honest: a unit tagged useful at three stages still counts once, in the cell where its evidence actually originated.
 
-Apply the four gap-survival tests before including any gap (concreteness, non-fabrication, boundary-restatement, existing-coverage), and default toward dropping over reframing. Ground every surviving gap in this pathway's own vocabulary and cite the specific unit number(s) it relates to. List at most 8 gaps; prioritise by importance at the deployment's current stage.
+Apply the four gap-survival tests before including any gap (concreteness, non-fabrication, boundary-restatement, existing-coverage), and default toward dropping over reframing. Ground every surviving gap in this pathway's own vocabulary and cite the specific unit number(s) it relates to. In a conversation draft, list at most 8 gaps; prioritise by importance at the deployment's current stage. In full source conversion there is no cap: every gap the source itself names is included, plus any that fail a stage's "done when" criterion. When the source points to material it never actually provides (e.g. "see Section 4 for how the institution responded"), that is a gap, not something to fill in.
 
 ### Section 3 — Micro-innovations
 
-Include at most 8 micro-innovations total across all unit types — choose those most transferable to other adoptions. Keep each main content field (Decision, Failure/Fix, Playbook steps, Asset description) to 3–4 sentences; keep Why and Condition to 2–3 sentences.
+In a conversation draft, include at most 8 micro-innovations total across all unit types — choose those most transferable to other adoptions. In full source conversion, include one unit per distinct reusable lesson (see Coverage modes). Keep each main content field (Decision, Failure/Fix, Playbook steps, Asset description) to 3–4 sentences; keep Why and Condition to 2–3 sentences. Detail that doesn't fit belongs in "What this looked like here," not on the cutting-room floor.
 
 Organize by dimension (use the Framework's dimension names as subheadings), and within each dimension, order units by Stage (Explore → Define → Pilot → Scale).
 
@@ -71,7 +93,12 @@ Each unit:
   - Failure and Fix: Failure, Fix, Insight, Condition — applies when, Condition — fails when.
   - Playbook: Playbook (the actual sequence, stated as steps), Note (if there's a common failure mode of skipping steps), Condition — applies when, Condition — fails when, Before → After (if available).
   - Toolkit Asset: Toolkit asset (what it actually is), Purpose (what the asset is actually for), Reusable as-is (what makes it liftable), Condition — applies when, Condition — fails when.
-- `Condition — fails when:` — when this unit's approach would not work or would backfire, as the source states it. Every unit has this field; if the source does not say, write exactly `Not documented in the source` rather than guessing.
+- `Condition — fails when:` — when this unit's approach would not work or would backfire, as the source states it. Every unit has this field; if the source does not say, write exactly `Not documented in the source` rather than guessing. A pathway-wide limit the source states (e.g. "transfers less cleanly where…") may be used here when it genuinely applies to the unit — say that it is pathway-wide.
+- Optional fields, after the conditions, only where the source itself gives the text:
+  - `Do:` and `Don't:` — the source's own do/don't guidance for this lesson.
+  - `Audience notes:` followed by indented sub-bullets, one per audience the source addresses (e.g. `  - Government: …`, `  - Technologist: …`, `  - Social sector / enterprise: …`, `  - Any adopter: …`). Put each callout box or audience-specific remark on the unit it is most about.
+- A checklist or question list in the source becomes a Toolkit Asset unit that reproduces every item in the source's own order. Never merge, drop or renumber its items: if the source has seven questions, the unit has seven.
+- In a Playbook, state the gate exactly as the source states it. Don't add a stricter gate ("don't advance until…") the source doesn't give.
 
 ### Section 4 — Toolkits and playbooks
 
@@ -101,6 +128,11 @@ Rules:
 - "Covers" cites actual Section numbers, field names, and unit ranges — not vague descriptions like "background info."
 - When a file is derivative of another (a condensed summary, an earlier draft of the same material), say so explicitly and mark it "confirms, doesn't add" rather than listing it as an independent source for content it merely restates.
 - If a source file contributed nothing that made it into the final document, don't list it — this appendix records what was actually used, not everything attached.
+- In full source conversion, follow the table with these contributor-only lists, as bullet lists, never tables (the app reads every table row in the appendix as a source-file row):
+  - `### Page anchors per unit` — for each unit, where in which source file it comes from (page, section or heading).
+  - `### Claims deliberately excluded` — anything left out of Sections 0–6 that a reader might expect there, and why: Framework examples that name this deployment but aren't in the raw material, figures you could not ground, internal notes.
+  - `### Inconsistencies inside the sources` — places where the sources disagree with themselves or each other, preserved as written rather than resolved.
+  - `### Source material not carried into adopter sections` — headings, internal notes (e.g. "to get details from X team") and boilerplate, and where any of their substance went instead.
 
 ## Classification rules (apply these before finalizing any unit's tags)
 
@@ -117,7 +149,8 @@ Rules:
 11. If a documented decision is expressed through a specific local tool, platform, or rail, separate the transferable practice (goes in Decision) from the specific instantiation (goes in "What this looked like here") — the specific tool is not itself the transferable claim.
 12. An alternative only counts if it was actually weighed for this specific deployment — general advisory commentary elsewhere in the source about what other adopters should consider does not qualify, even when topically related.
 13. Before finalizing, check whether two candidate units express the same reusable insight, just surfaced at different stages. If so, merge into one unit at its primary stage, using "Also relevant at" for the other — don't split one insight into two units.
-14. If any claim is ambiguous or underspecified in the source, don't resolve the ambiguity yourself and present your resolution as fact. State only what the source says, and if the ambiguity matters, add it to Section 2's gap list instead.
+14. If any claim is ambiguous or underspecified in the source, don't resolve the ambiguity yourself and present your resolution as fact. State only what the source says, and if the ambiguity matters, add it to Section 2's gap list instead. If the source says "three volumes" without naming them, write "three volumes (not specified in the source)" — don't supply plausible ones.
+15. A fact about another deployment that the source cites as an illustration (e.g. "Deployment X needed only five questions") stays attributed to that deployment. Never restate it as this deployment's own experience.
 
 ## Formatting and tone rules
 
@@ -143,3 +176,6 @@ Rules:
 - Section 1 includes scale, cost anchor, build effort, downstream reuse, and scope/non-transfer fields where the source material supports them.
 - The Source Trace appendix is keyed by source file, covers Sections 1, 3, and 4 (not units alone), correctly flags any derivative/confirms-only files, and is not numbered as "Section 7."
 - No Framework references, meta-commentary, or reclassification history remain anywhere in Sections 0–6.
+- Every number, date, quote, demo and named event in Sections 0–6 appears in the raw material — none came from an example of another deployment or from inference.
+- Internal working notes in the source (e.g. "to get details from X team") don't appear in Sections 0–6.
+- In full source conversion: every distinct lesson, callout, checklist item, figure and source-listed gap in the raw material is either in Sections 0–6 or named in the appendix's excluded-claims list.

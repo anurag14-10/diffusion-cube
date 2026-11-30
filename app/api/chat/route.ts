@@ -1,7 +1,7 @@
 import Anthropic from '@anthropic-ai/sdk';
-import { loadFrameworkContent, loadPathwayGenerationPrompt, loadResourcesContent, datedLine } from '@/lib/wiki-loader';
-import { adopterDocument, buildOverview, getPublishedDocument } from '@/lib/pathway-store';
-import { buildGrounding, pathwayPassages, lastUserText, type Surface } from '@/lib/retrieval';
+import { loadFrameworkContent, loadPathwayGenerationPrompt, loadResourcesContent } from '@/lib/wiki-loader';
+import { buildOverview, getPublishedDocument } from '@/lib/pathway-store';
+import { buildGrounding, openPathwayGrounding, type Surface } from '@/lib/retrieval';
 import {
   explorerSystemPrompt,
   contributorSystemPrompt,
@@ -23,10 +23,13 @@ import { isValidSlug } from '@/lib/slug';
 import { EXPLORE_PROBLEM_MESSAGES, exploreConversationProblem } from '@/lib/explore-guard';
 import { checkRateLimit } from '@/lib/rate-limit';
 import { recordAiUsage } from '@/lib/ai-usage';
+import { GENERATION_MODEL, GENERATION_SETTINGS } from '@/lib/models';
 import { messagesForMode, systemForMode } from '@/lib/prompt-cache';
 import { loadPublishedToolkitAssets } from '@/lib/toolkit-assets-server';
 
 import { logError, sessionUserId, withErrorHandling } from '@/lib/errors';
+import { PATHWAY_DRAFT_COMPLETE_MARKER, PATHWAY_DRAFT_MAX_TOKENS } from '@/lib/pathway-draft-stream';
+import { frameworkForGeneration } from '@/lib/framework-for-generation';
 const anthropic = new Anthropic({ apiKey: process.env.ANTHROPIC_API_KEY });
 
 const MODES = [
@@ -60,7 +63,7 @@ async function streamFailed(
   context: { mode: string; flow?: string; design_id?: string; pathway_slug?: string }
 ) {
   logError('api/chat', err, { ...context, kind: 'unexpected', path: '/api/chat', method: 'POST', user_id: await sessionUserId() });
-  recordAiUsage({ mode: context.mode, flow: context.flow, model: 'claude-sonnet-4-6', ok: false });
+  recordAiUsage({ mode: context.mode, flow: context.flow, model: GENERATION_MODEL, ok: false });
   controller.error(err);
 }
 
@@ -233,13 +236,13 @@ async function handlePOST(req: Request) {
     let response: Anthropic.Message;
     try {
       response = await anthropic.messages.create({
-        model: 'claude-sonnet-4-6',
-        max_tokens: 400,
+        ...GENERATION_SETTINGS,
+        max_tokens: 600,
         system: assetReuseSystemPrompt(),
         messages,
       });
     } catch (err) {
-      recordAiUsage({ mode, model: 'claude-sonnet-4-6', ok: false });
+      recordAiUsage({ mode, model: GENERATION_MODEL, ok: false });
       throw err;
     }
     recordAiUsage({ mode, model: response.model, usage: response.usage, ok: true });
@@ -253,12 +256,14 @@ async function handlePOST(req: Request) {
 
   // The Library (/explore). Every pathway comes from the app's own store
   // (lib/pathway-store.ts — published versions only; Source Trace stripped).
-  // With a pathway open, the chat is grounded in its document, plus passages
-  // from its public source documents for the latest question (seeded
-  // pathways only). With none open, in the library overview plus lessons
-  // retrieved across every pathway for the latest question (UC2/UC3,
-  // lib/retrieval.ts). Rate limiting and input checks above run first, so a
-  // refused request never costs a retrieval call.
+  // With a pathway open, the chat is grounded in its write-up — whole when it
+  // fits its token budget, otherwise the passages the latest question needs
+  // (or an overview on the opening turn), and nothing else: its original
+  // source documents are never added (lib/retrieval.ts
+  // openPathwayGrounding). With none open, in the library overview plus
+  // lessons retrieved across every pathway for the latest question (UC2/UC3).
+  // Rate limiting and input checks above run first, so a refused request
+  // never costs a retrieval call.
   if (mode === 'library') {
     const hasQuestion = Array.isArray(apiMessages) && apiMessages.length > 0;
     if (typeof pathwayId === 'string' && pathwayId) {
@@ -267,14 +272,11 @@ async function handlePOST(req: Request) {
       if (!isValidSlug(pathwayId)) return Response.json({ error: 'Unknown pathway.' }, { status: 404 });
       const doc = await getPublishedDocument(pathwayId);
       if (!doc) return Response.json({ error: 'Unknown pathway.' }, { status: 404 });
-      // Same date line the Analyse grounding carries, so the library
-      // prompt's dates rule has something to read.
-      const document = `${datedLine(doc.content, doc.created_at)}${adopterDocument(doc)}`;
       // Published toolkit assets for this pathway — public by the
       // contributors' consent.
       const toolkitAssets = await loadPublishedToolkitAssets({ pathwaySlug: pathwayId });
-      const passages = hasQuestion ? await pathwayPassages(pathwayId, lastUserText(apiMessages), 'explore') : '';
-      systemPrompt = libraryPathwaySystemPrompt(document, toolkitAssets, passages);
+      const grounding = await openPathwayGrounding({ doc, messages: hasQuestion ? apiMessages : [], flow: 'explore' });
+      systemPrompt = libraryPathwaySystemPrompt(grounding.writeUp, toolkitAssets, grounding.stable);
     } else {
       const { overview, count } = await buildOverview();
       const grounding = hasQuestion
@@ -290,8 +292,8 @@ async function handlePOST(req: Request) {
     }
 
     const stream = await anthropic.messages.stream({
-      model: 'claude-sonnet-4-6',
-      max_tokens: 1024,
+      ...GENERATION_SETTINGS,
+      max_tokens: 1536,
       system: systemForMode(mode, systemPrompt),
       messages: messagesForMode(mode, apiMessages),
     });
@@ -362,7 +364,9 @@ async function handlePOST(req: Request) {
   } else if (mode === 'pathway-draft') {
     const generationPromptContent = await loadPathwayGenerationPrompt();
     systemPrompt = pathwayDraftSystemPrompt(
-      frameworkContent,
+      // Without the real-deployment examples a draft would copy in as the
+      // contributor's own facts (lib/framework-for-generation.ts).
+      frameworkForGeneration(frameworkContent),
       generationPromptContent,
       grid ?? EMPTY_GRID,
       meta ?? {},
@@ -390,11 +394,16 @@ async function handlePOST(req: Request) {
   }
 
   const stream = await anthropic.messages.stream({
-    model: 'claude-sonnet-4-6',
+    ...GENERATION_SETTINGS,
     // A long companion reply plus its trailing <grid_update> JSON can run
-    // past 2048 tokens and be cut off mid-block, so companion keeps 8192.
+    // past 3000 tokens and be cut off mid-block, so companion keeps 12288.
     // Ordinary short replies are unaffected — this is a ceiling, not a target.
-    max_tokens: mode === 'companion' ? 8192 : mode === 'extract-insights' ? 1024 : mode === 'pathway-draft' ? 9000 : 4096,
+    // Every cap here is 1.5x its Sonnet 4.6 value: Sonnet 5.5's tokenizer
+    // spends ~1.45x the tokens on the same text (lib/tokens.ts).
+    // pathway-draft regenerates a whole pathway in one reply — see
+    // PATHWAY_DRAFT_MAX_TOKENS (lib/pathway-draft-stream.ts).
+    max_tokens:
+      mode === 'companion' ? 12288 : mode === 'extract-insights' ? 1536 : mode === 'pathway-draft' ? PATHWAY_DRAFT_MAX_TOKENS : 6144,
     system: systemForMode(mode, systemPrompt),
     messages: messagesForMode(mode, messages),
   });
@@ -403,11 +412,33 @@ async function handlePOST(req: Request) {
   const readable = new ReadableStream({
     async start(controller) {
       let fullResponse = '';
+      let stopReason: string | null = null;
       try {
         for await (const chunk of stream) {
           if (chunk.type === 'content_block_delta' && chunk.delta.type === 'text_delta') {
             fullResponse += chunk.delta.text;
             controller.enqueue(encoder.encode(chunk.delta.text));
+          } else if (chunk.type === 'message_delta') {
+            stopReason = chunk.delta.stop_reason ?? stopReason;
+          }
+        }
+        // A pathway draft is saved (and may be published verbatim) only when
+        // it carries this marker, so add it only when the model finished.
+        // Anything else — max_tokens above all — leaves it off, and the
+        // client discards the cut-off document (lib/pathway-draft-stream.ts).
+        if (mode === 'pathway-draft') {
+          if (stopReason === 'end_turn') {
+            controller.enqueue(encoder.encode(`\n${PATHWAY_DRAFT_COMPLETE_MARKER}`));
+          } else {
+            const reason = `stop_reason: ${stopReason ?? 'none'}, max_tokens: ${PATHWAY_DRAFT_MAX_TOKENS}`;
+            logError('api/chat', new Error(`pathway-draft ended without finishing (${reason})`), {
+              mode,
+              flow,
+              design_id: designId,
+              kind: 'unexpected',
+              path: '/api/chat',
+              method: 'POST',
+            });
           }
         }
         controller.close();

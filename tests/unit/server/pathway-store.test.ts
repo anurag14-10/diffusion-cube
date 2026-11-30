@@ -20,7 +20,6 @@ import {
   INDEX_ATTEMPTS,
   isContributorSourcePath,
   isSlugTaken,
-  publicSourceTexts,
   publishVersion,
   saveContributorSource,
   saveVersion,
@@ -348,22 +347,6 @@ describe('contributor originals', () => {
     expect(isContributorSourcePath('p2', path)).toBe(false);
     expect(isContributorSourcePath('p1', 'contrib/p1/../p2/x')).toBe(false);
     expect(isContributorSourcePath('p1', 42)).toBe(false);
-  });
-
-  it('publicSourceTexts returns the public originals with text of a published pathway only', async () => {
-    setup({
-      pathways: (op) => ({ data: op.filters.some((f) => f[2] === 'maha') ? { id: 'p1' } : null }),
-      pathway_sources: {
-        data: [
-          { id: 'a', file_name: 'a.pdf', extracted_text: 'A', is_public: true },
-          { id: 'b', file_name: 'b.png', extracted_text: '', is_public: true },
-          { id: 'c', file_name: 'c.pdf', extracted_text: 'C', is_public: false },
-        ],
-      },
-    });
-    expect(await publicSourceTexts('maha')).toEqual([{ id: 'a', file_name: 'a.pdf', text: 'A' }]);
-    expect(admin.ops('pathways', 'select')[0].filters).toContainEqual(['eq', 'status', 'published']);
-    expect(await publicSourceTexts('nope')).toEqual([]);
   });
 });
 

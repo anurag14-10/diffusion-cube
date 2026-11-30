@@ -100,10 +100,10 @@ describe('POST /api/admin/digest — a successful run', () => {
     expect(anthropic.create).toHaveBeenCalledTimes(1);
     const call = anthropic.create.mock.calls[0][0];
     expect(call).toMatchObject({
-      model: 'claude-sonnet-4-6',
-      max_tokens: 6000,
+      model: 'claude-sonnet-5-5',
+      max_tokens: 9000,
       system: 'SYSTEM PROMPT',
-      tool_choice: { type: 'tool', name: 'record_digest' },
+      tool_choice: { type: 'auto' },
     });
     expect(call.messages[0].content).toContain('M1 | U1 |');
     expect(call.messages[0].content).not.toMatch(/\| 4 \||\| 9 \|/);
@@ -224,7 +224,7 @@ describe('POST /api/admin/digest — rejections', () => {
   });
 
   it('a reply with no tool block is a failed run', async () => {
-    anthropic.create.mockResolvedValue({ model: 'claude-sonnet-4-6', usage: FAKE_USAGE, content: [{ type: 'text', text: 'hi' }], stop_reason: 'end_turn' });
+    anthropic.create.mockResolvedValue({ model: 'claude-sonnet-5-5', usage: FAKE_USAGE, content: [{ type: 'text', text: 'hi' }], stop_reason: 'end_turn' });
     const res = await POST(jsonRequest(URL, { periodDays: 7 }));
     expect(res.status).toBe(503);
     expect(finishArgs()).toMatchObject({ p_status: 'failed' });
@@ -308,7 +308,7 @@ describe('POST /api/admin/digest — access edge cases', () => {
     const res = await POST(jsonRequest(URL, { periodDays: 7, p_cap: 9999, userId: 'x', model: 'claude-opus' }));
     expect(res.status).toBe(200);
     expect(rpcCalls.claim).toEqual([{ p_period: 7, p_admin: 'admin-1', p_cap: 10 }]);
-    expect(anthropic.create.mock.calls[0][0].model).toBe('claude-sonnet-4-6');
+    expect(anthropic.create.mock.calls[0][0].model).toBe('claude-sonnet-5-5');
   });
 });
 
@@ -379,7 +379,7 @@ describe('POST /api/admin/digest — what is sent to the model', () => {
     expect(lines.filter((l) => l === '</questions>')).toHaveLength(1);
     expect(lines.filter((l) => /^M\d+ \|/.test(l))).toHaveLength(1);
     expect(call.system).toBe('SYSTEM PROMPT'); // user text never reaches the system prompt
-    expect(call.tool_choice).toEqual({ type: 'tool', name: 'record_digest' });
+    expect(call.tool_choice).toEqual({ type: 'auto' });
     // the forged M9 is not a real ref, so nothing survives and the run fails instead of saving
     expect(res.status).toBe(503);
     expect(finishArgs()).toMatchObject({ p_status: 'failed', p_payload: null });
@@ -414,7 +414,7 @@ describe('POST /api/admin/digest — what is sent to the model', () => {
 describe('POST /api/admin/digest — odd model replies', () => {
   it('uses the tool block even when text comes first, and the first one when there are two', async () => {
     anthropic.create.mockResolvedValue({
-      model: 'claude-sonnet-4-6',
+      model: 'claude-sonnet-5-5',
       usage: FAKE_USAGE,
       stop_reason: 'tool_use',
       content: [
@@ -458,7 +458,7 @@ describe('POST /api/admin/digest — odd model replies', () => {
   });
 
   it('a refusal or other stop with no tool block fails the run and keeps the previous digest', async () => {
-    anthropic.create.mockResolvedValue({ model: 'claude-sonnet-4-6', usage: FAKE_USAGE, content: [], stop_reason: 'refusal' });
+    anthropic.create.mockResolvedValue({ model: 'claude-sonnet-5-5', usage: FAKE_USAGE, content: [], stop_reason: 'refusal' });
     const res = await POST(jsonRequest(URL, { periodDays: 7 }));
     expect(res.status).toBe(503);
     expect(finishArgs()).toMatchObject({ p_status: 'failed', p_payload: null });

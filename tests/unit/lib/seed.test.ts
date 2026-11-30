@@ -1,6 +1,6 @@
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { chunkText, extensionOf, sourceKey, storagePath, validateManifest } from '@/lib/seed';
+import { chunkText, extensionOf, pathwayDocumentFromReply, sourceKey, storagePath, validateManifest } from '@/lib/seed';
 
 const BASE = '/data/seed';
 const exists = (files: string[]) => (p: string) => files.includes(p);
@@ -105,5 +105,37 @@ describe('chunkText', () => {
     const chunks = chunkText('x'.repeat(5000), 1600, 200);
     expect(chunks.every((c) => c.length <= 1600)).toBe(true);
     expect(chunks.length).toBe(4);
+  });
+});
+
+describe('pathwayDocumentFromReply', () => {
+  const DOC = '---\ntitle: Blue Dots\nstage: Pilot\n---\n\n# Blue Dots\n\n## Section 0 — Reading guide\n\nText.';
+
+  it('returns a reply that is just the document', () => {
+    expect(pathwayDocumentFromReply(DOC)).toBe(DOC);
+  });
+
+  it('drops a sentence before the frontmatter', () => {
+    expect(pathwayDocumentFromReply(`Here is the pathway document:\n\n${DOC}`)).toBe(DOC);
+  });
+
+  it('unwraps a markdown code fence', () => {
+    expect(pathwayDocumentFromReply(`\`\`\`markdown\n${DOC}\n\`\`\``)).toBe(DOC);
+    expect(pathwayDocumentFromReply(`Sure.\n\`\`\`\n${DOC}\n\`\`\`\n`)).toBe(DOC);
+  });
+
+  it('finds title: further down the frontmatter block', () => {
+    const doc = '---\ndescription: x\ntitle: Y\n---\nBody';
+    expect(pathwayDocumentFromReply(`Intro\n${doc}`)).toBe(doc);
+  });
+
+  it('does not treat a horizontal rule in a preamble as frontmatter', () => {
+    expect(pathwayDocumentFromReply(`Notes\n---\nmore notes\n---\n${DOC}`)).toBe(DOC);
+  });
+
+  it('returns null when there is no frontmatter', () => {
+    expect(pathwayDocumentFromReply('# Blue Dots\n\nNo frontmatter here.')).toBeNull();
+    expect(pathwayDocumentFromReply('')).toBeNull();
+    expect(pathwayDocumentFromReply('---\nnot a frontmatter block\n---\nBody')).toBeNull();
   });
 });
