@@ -362,19 +362,6 @@ describe('buildGrounding', () => {
     });
   });
 
-  it('logs one routing line: the classifier decision and the pathways returned', async () => {
-    classifierSays({ kind: 'broad', pathway_slugs: [], stage: 'Pilot', search_text: 'data sharing' });
-    units = [unit('maha', 1)];
-    await buildGrounding({ surface: 'explore-overview', messages: msgs('q'), flow: 'explore' });
-    const lines = vi.mocked(console.info).mock.calls.filter((c) => c[0] === '[retrieval] routed');
-    expect(lines).toHaveLength(1);
-    expect(JSON.parse(lines[0][1] as string)).toEqual({
-      surface: 'explore-overview', flow: 'explore', open_slug: null, kind: 'broad', group: 'problem', context: null, from_model: true, named_slugs: [],
-      dimension: null, stage: 'Pilot', unit_types: [], scope: null, search_text: 'data sharing',
-      filtered_pathways: 1, relaxed: true, result_slugs: ['maha'], write_ups: {}, grounding_tokens: expect.any(Number),
-    });
-  });
-
   it('says so when nothing is published yet, without calling Haiku', async () => {
     vi.mocked(listPublished).mockResolvedValue([]);
     const g = await buildGrounding({ surface: 'analyse', messages: msgs('x') });
@@ -401,9 +388,9 @@ describe('openPathwayGrounding (library chat with a pathway open)', () => {
     expect(embedTexts).not.toHaveBeenCalled();
   });
 
-  it('the opening turn has no group (it keeps its own short teaser), with no model call', async () => {
+  it('the opening turn is the overview group, with no model call', async () => {
     const g = await openPathwayGrounding({ doc: asDoc('# maha doc\n\nShort write-up.'), messages: [] });
-    expect(g.group).toBeNull();
+    expect(g.group).toBe('overview');
     expect(anthropic.create).not.toHaveBeenCalled();
   });
 

@@ -93,7 +93,7 @@ describe('PROMPT_CACHE_BREAK', () => {
 
 describe('LIBRARY_KICKOFF_PROMPT', () => {
   it('is the fixed first user turn for a library conversation', () => {
-    expect(LIBRARY_KICKOFF_PROMPT).toBe('Give me a quick, engaging overview of this pathway to start our conversation.');
+    expect(LIBRARY_KICKOFF_PROMPT).toBe('Give me a quick summary of this pathway.');
   });
 });
 

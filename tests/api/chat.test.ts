@@ -32,7 +32,7 @@ import { createClient } from '@/lib/supabase/server';
 import { createAdminClient } from '@/lib/supabase/admin';
 import { EMPTY_GRID } from '@/lib/dimensions';
 import { GENERIC_ERROR_MESSAGE } from '@/lib/error-messages';
-import { LIBRARY_KICKOFF_PROMPT } from '@/lib/system-prompts';
+import { LIBRARY_KICKOFF_PROMPT, OPENING_OVERVIEW_SHAPE_BLOCK } from '@/lib/system-prompts';
 import { buildGrounding, openPathwayGrounding } from '@/lib/retrieval';
 import { buildOverview, getPublishedDocument } from '@/lib/pathway-store';
 import { POST } from '@/app/api/chat/route';
@@ -401,15 +401,24 @@ describe('POST /api/chat — library mode (public /explore)', () => {
     expect(system[1].text).toContain('Never imply the list covers every deployment that exists');
   });
 
-  it('shapes an open-pathway follow-up by its group, and leaves the opening teaser unshaped', async () => {
+  it('shapes an open-pathway turn by its group, and leaves it unshaped when there is none', async () => {
     vi.mocked(openPathwayGrounding).mockResolvedValue({ writeUp: 'WHOLE WRITE-UP', stable: true, group: 'overview' });
     await (await post({ mode: 'library', messages: [userMsg('Give me an overview of this')], pathwayId: 'mahavistaar' })).text();
     expect(systemText(streamArgs().system)).toContain('**Status, scale and outcomes**');
 
     anthropic.stream.mockClear();
     vi.mocked(openPathwayGrounding).mockResolvedValue({ writeUp: 'WHOLE WRITE-UP', stable: true, group: null });
-    await (await post({ mode: 'library', messages: [], pathwayId: 'mahavistaar' })).text();
+    await (await post({ mode: 'library', messages: [userMsg('Who built it?')], pathwayId: 'mahavistaar' })).text();
     expect(systemText(streamArgs().system)).not.toContain('# Shape of this answer');
+  });
+
+  it('opens a clicked pathway with the crisp opening summary, not the full overview', async () => {
+    vi.mocked(openPathwayGrounding).mockResolvedValue({ writeUp: 'WHOLE WRITE-UP', stable: true, group: 'overview' });
+    await (await post({ mode: 'library', messages: [], pathwayId: 'mahavistaar' })).text();
+    const system = systemText(streamArgs().system);
+    expect(system).toContain(OPENING_OVERVIEW_SHAPE_BLOCK.trim());
+    expect(system).toContain('**Status and scale**');
+    expect(system).not.toContain('**Status, scale and outcomes**');
   });
 
   it("404s 'index' — the index file is never a pathway", async () => {

@@ -401,12 +401,6 @@ export const RELAX_BELOW_PATHWAYS = 3;
 
 type SearchFilters = { dimension?: DimensionCode; stage?: Stage; unitTypes?: UnitType[] };
 
-// What the search did, for the routing log.
-interface SearchTrace {
-  filteredPathways: number | null; // distinct pathways the filtered search found; null when unfiltered
-  relaxed: boolean;
-}
-
 // The classifier's filters are a preference, not a requirement: Haiku sets
 // them inconsistently (the same question gets a stage on one run and none on
 // the next), and as hard SQL filters they can silently drop every pathway
@@ -420,7 +414,6 @@ async function searchUnits(opts: {
   slugs?: string[];
   filters: SearchFilters;
   count: number;
-  trace: SearchTrace;
 }): Promise<UnitHit[]> {
   const { dimension, stage, unitTypes } = opts.filters;
   const vector = await opts.vector();
@@ -428,11 +421,8 @@ async function searchUnits(opts: {
   const filtered = await hybridSearch({ ...base, dimension, stage, unitTypes });
   if (!dimension && !stage && !unitTypes?.length) return filtered;
 
-  const pathways = new Set(filtered.map((u) => u.slug)).size;
-  opts.trace.filteredPathways = pathways;
-  if (pathways >= RELAX_BELOW_PATHWAYS) return filtered;
+  if (new Set(filtered.map((u) => u.slug)).size >= RELAX_BELOW_PATHWAYS) return filtered;
 
-  opts.trace.relaxed = true;
   const open = await hybridSearch(base);
   const have = new Set(filtered.map((u) => u.id));
   return [...filtered, ...open.filter((u) => !have.has(u.id))].slice(0, opts.count);
@@ -529,18 +519,15 @@ export async function buildGrounding(opts: {
 
   const cls = await classifyQuery({ messages: opts.messages, surface: opts.surface, published, openSlug: opts.openSlug, flow: opts.flow });
   const searchText = (opts.situationText && opts.surface === 'document' ? opts.situationText : cls.searchText) || '';
-  const trace: SearchTrace = { filteredPathways: null, relaxed: false };
-  const grounding: Grounding = { ...(await shapeGrounding(opts, published, cls, searchText, trace)), group: cls.group };
-  logRouting(opts, cls, searchText, trace, grounding);
-  return grounding;
+  return { ...(await shapeGrounding(opts, published, cls, searchText)), group: cls.group };
 }
 
 // The library chat with one pathway open: its write-up (whole when it fits,
 // otherwise the passages the latest question needs, or an overview on the
 // opening turn). `stable`: the write-up text is the same every turn (sent
 // whole), so it can sit in the cached part of the prompt. `group`: overview
-// or detail for a question, null on the opening turn (which keeps its own
-// short teaser).
+// or detail for a question, overview on the opening turn (the chat route
+// gives that turn its own crisp opening summary).
 export async function openPathwayGrounding(opts: {
   doc: WriteUpDoc;
   messages: ChatMessage[];
@@ -559,55 +546,10 @@ export async function openPathwayGrounding(opts: {
   const scope: WriteUpScope = cls.scope ?? (cls.searchText ? 'detail' : 'overview');
   const vector = vectorOnce(cls.searchText);
   const writeUp = await writeUpGrounding(doc, { searchText: cls.searchText, vector, budget, scope });
-  const group = opts.messages.length ? cls.group : null;
-  logRouting({ surface: 'explore-pathway', flow, openSlug: doc.slug }, cls, cls.searchText, { filteredPathways: null, relaxed: false }, {
-    kind: 'specific',
-    group: cls.group,
-    text: writeUp.text,
-    slugs: [doc.slug],
-    writeUps: { [doc.slug]: writeUp.mode },
-  });
+  // The opening turn (a pathway just clicked, no question yet) gets the
+  // overview shape — the same structured overview a typed "what is X" gets.
+  const group: AnswerGroup | null = opts.messages.length ? cls.group : 'overview';
   return { writeUp: writeUp.text, stable: writeUp.mode === 'whole', group };
-}
-
-// One line per grounded message: what the classifier decided, what the
-// search returned and what it cost, so a pathway missing from an answer can
-// be traced to routing (kind / filters / search text) or to the model
-// leaving it out.
-function logRouting(
-  opts: { surface: Surface; flow?: string | null; openSlug?: string | null },
-  cls: Classification,
-  searchText: string,
-  trace: SearchTrace,
-  grounding: Grounding
-) {
-  try {
-    console.info(
-      '[retrieval] routed',
-      JSON.stringify({
-        surface: opts.surface,
-        flow: opts.flow ?? null,
-        open_slug: opts.openSlug ?? null,
-        kind: cls.kind,
-        group: cls.group,
-        context: cls.context ?? null,
-        from_model: cls.fromModel,
-        named_slugs: cls.slugs,
-        dimension: cls.dimension ?? null,
-        stage: cls.stage ?? null,
-        unit_types: cls.unitTypes ?? [],
-        scope: cls.scope ?? null,
-        search_text: searchText.slice(0, 200),
-        filtered_pathways: trace.filteredPathways,
-        relaxed: trace.relaxed,
-        result_slugs: grounding.slugs,
-        write_ups: grounding.writeUps ?? {},
-        grounding_tokens: estimateTokens(grounding.text),
-      })
-    );
-  } catch {
-    // Logging must never break a chat.
-  }
 }
 
 // ── Discovery (G1 problem / G2 context) ────────────────────────────────────
@@ -697,10 +639,9 @@ async function discoveryGrounding(
   cls: Classification,
   searchText: string,
   vector: () => Promise<string | null>,
-  filters: SearchFilters,
-  trace: SearchTrace
+  filters: SearchFilters
 ): Promise<Omit<Grounding, 'group'>> {
-  const units = await searchUnits({ searchText, vector, filters, count: LIMITS.broad.units, trace });
+  const units = await searchUnits({ searchText, vector, filters, count: LIMITS.broad.units });
   const ranked: string[] = [];
   for (const u of units) if (!ranked.includes(u.slug)) ranked.push(u.slug);
 
@@ -754,15 +695,14 @@ async function shapeGrounding(
   opts: { surface: Surface; sector?: string | null; flow?: string | null },
   published: PublishedCard[],
   cls: Classification,
-  searchText: string,
-  trace: SearchTrace
+  searchText: string
 ): Promise<Omit<Grounding, 'group'>> {
   const filters: SearchFilters = { dimension: cls.dimension, stage: cls.stage, unitTypes: cls.unitTypes };
   const vector = vectorOnce(searchText);
   const modes = (docs: { slug: string }[], ups: WriteUp[]) => Object.fromEntries(docs.map((d, i) => [d.slug, ups[i].mode]));
 
   if (cls.kind === 'broad' && (cls.group === 'problem' || cls.group === 'context')) {
-    return discoveryGrounding(published, cls, searchText, vector, filters, trace);
+    return discoveryGrounding(published, cls, searchText, vector, filters);
   }
 
   if (cls.kind === 'specific') {
@@ -780,7 +720,7 @@ async function shapeGrounding(
     const sectorSlugs = sector
       ? published.filter((p) => p.sector && (p.sector.toLowerCase().includes(sector) || sector.includes(p.sector.toLowerCase()))).map((p) => p.slug)
       : [];
-    const units = await searchUnits({ searchText, vector, slugs: sectorSlugs, filters, count: LIMITS.situation.units, trace });
+    const units = await searchUnits({ searchText, vector, slugs: sectorSlugs, filters, count: LIMITS.situation.units });
     const ranked: string[] = [];
     for (const u of units) if (!ranked.includes(u.slug)) ranked.push(u.slug);
     const top = ranked.slice(0, LIMITS.situation.pathways);
@@ -802,7 +742,7 @@ async function shapeGrounding(
   }
 
   if (cls.kind === 'broad') {
-    const units = await searchUnits({ searchText, vector, filters, count: LIMITS.broad.units, trace });
+    const units = await searchUnits({ searchText, vector, filters, count: LIMITS.broad.units });
     // At most LIMITS.broad.pathways pathways, and at most
     // BROAD_UNITS_PER_PATHWAY lessons from any one, so a long pathway
     // can't crowd the others out.
@@ -849,7 +789,7 @@ async function shapeGrounding(
   }
 
   // patterns
-  const units = await searchUnits({ searchText, vector, filters, count: LIMITS.patterns.units, trace });
+  const units = await searchUnits({ searchText, vector, filters, count: LIMITS.patterns.units });
   if (units.length === 0) return { kind: 'patterns', text: NOTHING, slugs: [] };
   const groups = groupPatterns(units);
   const budget = { left: TOKEN_BUDGETS.patternUnits };

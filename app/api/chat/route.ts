@@ -276,7 +276,7 @@ async function handlePOST(req: Request) {
       // contributors' consent.
       const toolkitAssets = await loadPublishedToolkitAssets({ pathwaySlug: pathwayId });
       const grounding = await openPathwayGrounding({ doc, messages: hasQuestion ? apiMessages : [], flow: 'explore' });
-      systemPrompt = libraryPathwaySystemPrompt(grounding.writeUp, toolkitAssets, grounding.stable, grounding.group);
+      systemPrompt = libraryPathwaySystemPrompt(grounding.writeUp, toolkitAssets, grounding.stable, grounding.group, !hasQuestion);
     } else {
       const { overview, count } = await buildOverview();
       const grounding = hasQuestion ? await buildGrounding({ surface: 'explore-overview', messages: apiMessages, flow: 'explore' }) : null;

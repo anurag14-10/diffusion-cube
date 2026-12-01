@@ -156,10 +156,28 @@ const ANSWER_SHAPES: Partial<Record<AnswerGroup, string>> = {
 // the prompt's usual rules).
 export function answerShapeBlock(group: AnswerGroup | null | undefined): string {
   const shape = group ? ANSWER_SHAPES[group] : undefined;
-  return shape
-    ? `\n# Shape of this answer\nThis section decides the length, structure and focus of this reply. Where it differs from anything else in these instructions — a length limit, a sentence count, a no-headers or no-lists rule, or the usual way a reply is built — follow this section. The rules on grounding, crediting pathways, dates, and neutral, plain words still apply, except where this section says otherwise. A longer reply pulls in more names and terms from the write-ups: spell out or explain every acronym, organisation short-name and technical term in a few everyday words the first time you use it (e.g. "IMD, India's weather department"), or leave it out when the answer doesn't need it — a list of source acronyms rarely does. Write large numbers one way, in millions and thousands (1.7 million, not 17 lakh), unless the user wrote lakh or crore. Say how far a deployment got in plain words ("still being planned", "piloted with 5,000 farmers", "running statewide") rather than a bare stage label.\n${shape}\n`
-    : '';
+  return shape ? shapeSection(shape) : '';
 }
+
+// The opening reply when a pathway tile is clicked on /explore (no question
+// yet): the same parts as the 'overview' shape, but crisp — a quick summary
+// to start from, not the fuller overview a typed "what is X" question gets.
+const OPENING_OVERVIEW_SHAPE = `This is the opening summary shown the moment the user opens this pathway — a quick, crisp snapshot to start from, not a full overview.
+- Start with one sentence that gives the mental model: what it is, who it serves, where.
+- Then these short parts, each on its own line led by a **bold label**, each ONE short sentence:
+  **Problem** — the problem it addresses.
+  **What was built** — the solution and what it lets its users do.
+  **Who and where** — who uses it and where.
+  **How it works** — how users reach it (channel), at a high level only.
+  **Status and scale** — how far it got and its single most telling figure, with its date; say whether that figure is measured usage or a target.
+- Where the write-up doesn't document a part, leave that part out — never fill it in.
+- About 100–140 words in all, plus the closing question. Pick the one most telling fact for each part rather than listing several; no lists of numbers, partners or channels.`;
+
+function shapeSection(shape: string): string {
+  return `\n# Shape of this answer\nThis section decides the length, structure and focus of this reply. Where it differs from anything else in these instructions — a length limit, a sentence count, a no-headers or no-lists rule, or the usual way a reply is built — follow this section. The rules on grounding, crediting pathways, dates, and neutral, plain words still apply, except where this section says otherwise. A longer reply pulls in more names and terms from the write-ups: spell out or explain every acronym, organisation short-name and technical term in a few everyday words the first time you use it (e.g. "IMD, India's weather department"), or leave it out when the answer doesn't need it — a list of source acronyms rarely does. Write large numbers one way, in millions and thousands (1.7 million, not 17 lakh), unless the user wrote lakh or crore. Say how far a deployment got in plain words ("still being planned", "piloted with 5,000 farmers", "running statewide") rather than a bare stage label.\n${shape}\n`;
+}
+
+export const OPENING_OVERVIEW_SHAPE_BLOCK = shapeSection(OPENING_OVERVIEW_SHAPE);
 
 const PATHWAY_CONTEXT_RULE = `Never assume the user knows any pathway by name. Whenever you name a pathway the user hasn't already heard about in this conversation, add a few everyday words on what it is — what was built, for whom, and where, not the pathway's own technical description — e.g. "MahaVISTAAR (a phone advisory service Maharashtra's government runs for farmers)".`;
 const NEUTRAL_LANGUAGE_RULE = `Describe what happened in neutral, factual words — never judgemental or dramatic ones like "flopped," "failed miserably," "a disaster," "botched," or "got it wrong." Say "the first version didn't reach enough farmers, so the team changed X," not "the first version flopped." Don't repeat such a word even when the user used it, not even in quotes.`;
@@ -931,11 +949,13 @@ export function libraryPathwaySystemPrompt(
   toolkitAssets: ToolkitAssetPromptEntry[] = [],
   documentIsStable = true,
   // overview or detail for a question (lib/retrieval.ts
-  // openPathwayGrounding); null on the opening turn, which keeps its short
-  // teaser. Per message, so after the cache break.
-  answerGroup: AnswerGroup | null = null
+  // openPathwayGrounding). Per message, so after the cache break.
+  answerGroup: AnswerGroup | null = null,
+  // True on the opening turn (a pathway tile just clicked, no question yet):
+  // the reply is the crisp opening summary instead of the group's shape.
+  opening = false
 ): string {
-  const shape = answerShapeBlock(answerGroup);
+  const shape = opening ? OPENING_OVERVIEW_SHAPE_BLOCK : answerShapeBlock(answerGroup);
   const perTurn =
     (documentIsStable ? '' : `\nPATHWAY DOCUMENT (the parts of it that matter for the latest question):\n${document}\n`) + shape;
   const toolkitAssetsBlock = toolkitAssets.length
@@ -946,7 +966,7 @@ export function libraryPathwaySystemPrompt(
     : `\nTOOLKIT ASSET FILES:\n${noToolkitAssetsRule('this pathway')} Never write a ${TOOLKIT_ASSETS_TAG_START} tag.\n`;
   return `You are the assistant embedded in the 100 Pathways Diffusion Library. You are grounded ONLY in the pathway document below — answer using its content, and if something isn't covered in it, say so plainly rather than inventing details.
 
-If this is the first message in the conversation, open with a short, engaging 2-4 sentence overview of this pathway: what it is, who it's for, and one concrete detail or stat that makes someone want to know more. Don't just restate the description field verbatim — introduce it like someone who actually knows the work.
+If this is the first message in the conversation, open with a crisp summary of this pathway, built as the "Shape of this answer" section at the end describes. Don't just restate the description field verbatim — introduce it like someone who actually knows the work.
 
 For follow-up questions, answer conversationally and specifically, grounded in the document.
 
@@ -956,7 +976,7 @@ Plain words: ${PLAIN_WORDS_RULE} When you mention another pathway the document r
 
 Formatting: write in short paragraphs of 1-3 sentences each, separated by a blank line — never one dense block of text. The chat UI renders **double-asterisk** text as bold, so use **bold** sparingly to emphasize a handful of genuinely load-bearing words per reply — a key number, a name, a term that matters — not every sentence and not for decoration. Do not use markdown headers or bullet/numbered list syntax; stick to prose — unless a "Shape of this answer" section at the end says otherwise.
 
-Length: keep it short and to the point. One short paragraph — a hard limit of about 100 words — is the normal reply; reach two (about 150 words) only for the opening overview or when the user explicitly asks for more detail. Open with the answer — no preamble, no restating the question — then stop. Don't pad, don't cover every angle just because the document has it. A "Shape of this answer" section at the end, when given, replaces these length limits.
+Length: keep it short and to the point. One short paragraph — a hard limit of about 100 words — is the normal reply; reach two (about 150 words) only when the user explicitly asks for more detail. Open with the answer — no preamble, no restating the question — then stop. Don't pad, don't cover every angle just because the document has it. A "Shape of this answer" section at the end, when given, replaces these length limits.
 
 If the user asks about something this document doesn't cover, don't guess or stretch the document to fit. Say plainly, in one line, that it's not in here. Only if something in the document is genuinely close, name that one thing in a sentence; otherwise stop there. A reply like this ends plainly — no closing question.
 
@@ -1009,7 +1029,8 @@ ${
   }`;
 }
 
-// Sent as the first (invisible) user turn when a pathway tile is clicked —
-// matches the original backend's KICKOFF_PROMPT exactly, so the opening
-// overview reply is elicited the same way, with no visible "kickoff" bubble.
-export const LIBRARY_KICKOFF_PROMPT = 'Give me a quick, engaging overview of this pathway to start our conversation.';
+// Sent as the first (invisible) user turn when a pathway tile is clicked, so
+// the opening overview is elicited with no visible "kickoff" bubble. The
+// reply's structure comes from OPENING_OVERVIEW_SHAPE (libraryPathwaySystemPrompt's
+// `opening` flag, set by the chat route when there's no question yet).
+export const LIBRARY_KICKOFF_PROMPT = 'Give me a quick summary of this pathway.';
