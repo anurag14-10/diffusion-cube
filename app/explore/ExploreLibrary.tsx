@@ -5,6 +5,7 @@ import { createClient } from '@/lib/supabase/client';
 import { GENERIC_ERROR_MESSAGE } from '@/lib/error-messages';
 import { libraryStages, type Accent, type LibraryPathway, type Stage } from '@/lib/library-types';
 import { parseToolkitAssetsTag, stripToolkitAssetsTag } from '@/lib/toolkit-assets';
+import { parsePathwaySourcesTag, stripPathwaySourcesTag } from '@/lib/library-sources';
 import ToolkitAssetCards from '@/components/ToolkitAssetCards';
 import VoiceInputButton from '@/components/VoiceInputButton';
 import MessageFeedback from '@/components/MessageFeedback';
@@ -13,6 +14,10 @@ import { newMessageId, type FeedbackVote } from '@/lib/message-feedback';
 // toolkitAssets: ids of published toolkit assets an assistant reply offered
 // (parsed from its trailing <toolkit_assets> tag, which is never shown) —
 // rendered as download cards under that reply and saved with the chat.
+// pathwaySources: slugs of the published pathways a library-wide reply named
+// (parsed from its trailing <pathway_sources> tag, also never shown) —
+// rendered as "Sources" links under that reply, each opening that pathway's
+// chat, and saved with the chat (the counterpart of /analyse's Sources).
 // `notice` marks a client-made status bubble (a rejected request) — shown, but
 // never sent back to /api/chat as history and never saved.
 // `id` is set on each finished reply so it can be rated (thumbs up/down);
@@ -24,6 +29,7 @@ type ChatMessage = {
   role: 'user' | 'assistant';
   content: string;
   toolkitAssets?: string[];
+  pathwaySources?: string[];
   notice?: true;
   id?: string;
   feedback?: FeedbackVote;
@@ -60,6 +66,12 @@ const accentText: Record<Accent, string> = {
   blue: 'text-blue',
   navy: 'text-navy',
 };
+// What a reply shows: the text minus its trailing machine-read tags, cut at
+// the first one even while it is still streaming in.
+function visibleReply(text: string): string {
+  return stripPathwaySourcesTag(stripToolkitAssetsTag(text));
+}
+
 const accentBadge: Record<Accent, string> = {
   coral: 'bg-coral-soft text-coral',
   yellow: 'bg-yellow-soft text-[#8a6b00]',
@@ -261,23 +273,29 @@ export default function ExploreLibrary({
           firstChunk = false;
           setIsThinking(false);
         }
-        // Hide the <toolkit_assets> tag from the moment it starts streaming.
-        setMessages([...history, { role: 'assistant', content: stripToolkitAssetsTag(text) }]);
+        // Hide the trailing tags from the moment they start streaming.
+        setMessages([...history, { role: 'assistant', content: visibleReply(text) }]);
       }
       const assetIds = parseToolkitAssetsTag(text);
+      // Only the library-wide chat names sources; only published pathways
+      // become links.
+      const sourceSlugs = pathwayId
+        ? []
+        : parsePathwaySourcesTag(text).filter((slug) => allPathways.some((p) => p.id === slug));
       const reply: ChatMessage = {
         role: 'assistant',
         id: newMessageId(),
         at: new Date().toISOString(),
-        content: stripToolkitAssetsTag(text),
+        content: visibleReply(text),
         ...(assetIds.length ? { toolkitAssets: assetIds } : {}),
+        ...(sourceSlugs.length ? { pathwaySources: sourceSlugs } : {}),
       };
       setMessages([...history, reply]);
       void saveConversation([...history.filter((m) => !m.notice), reply], pathway);
     } catch {
       // Couldn't reach the server, or the reply broke off partway: keep what
       // arrived, put the generic message under it, and don't save the turn.
-      const partial = stripToolkitAssetsTag(text).trim();
+      const partial = visibleReply(text).trim();
       setMessages([
         ...history,
         {
@@ -347,6 +365,8 @@ export default function ExploreLibrary({
     return (
       <ChatView
         selected={selected}
+        pathways={allPathways}
+        onOpenPathway={startPathwayChat}
         conversationId={currentConversationId}
         onFeedback={setMessageFeedback}
         messages={messages}
@@ -591,6 +611,8 @@ function PathwayCard({
 
 function ChatView({
   selected,
+  pathways,
+  onOpenPathway,
   conversationId,
   onFeedback,
   messages,
@@ -602,6 +624,8 @@ function ChatView({
   onBack,
 }: {
   selected: LibraryPathway | null;
+  pathways: LibraryPathway[];
+  onOpenPathway: (pathway: LibraryPathway) => void;
   conversationId: string | null;
   onFeedback: (messageId: string, vote: FeedbackVote | null) => void;
   messages: ChatMessage[];
@@ -665,6 +689,9 @@ function ChatView({
               {m.role === 'assistant' && m.toolkitAssets?.length && selected ? (
                 <ToolkitAssetCards ids={m.toolkitAssets} pathwaySlug={selected.id} />
               ) : null}
+              {m.role === 'assistant' && m.pathwaySources?.length ? (
+                <PathwaySources slugs={m.pathwaySources} pathways={pathways} onOpen={onOpenPathway} />
+              ) : null}
               {m.role === 'assistant' && m.id && !m.notice ? (
                 <MessageFeedback
                   key={m.id}
@@ -710,6 +737,45 @@ function ChatView({
           <VoiceInputButton value={draft} onChange={setDraft} />
           <SendButton disabled={!draft.trim() || isThinking} />
         </form>
+      </div>
+    </div>
+  );
+}
+
+// The pathways a library-wide reply named, as links under it — same look as
+// /analyse's Sources (components/ChatPanel.tsx). Each opens that pathway's
+// own chat; a slug no longer published is left out.
+function PathwaySources({
+  slugs,
+  pathways,
+  onOpen,
+}: {
+  slugs: string[];
+  pathways: LibraryPathway[];
+  onOpen: (pathway: LibraryPathway) => void;
+}) {
+  const linked = slugs
+    .map((slug) => pathways.find((p) => p.id === slug))
+    .filter((p): p is LibraryPathway => !!p);
+  if (linked.length === 0) return null;
+  return (
+    <div className="mt-3 border-t border-navy/10 pt-3">
+      <p className="mb-2 text-[11px] font-semibold uppercase tracking-[0.12em] text-ink-soft">Sources</p>
+      <div className="space-y-1">
+        {linked.map((p) => (
+          <button
+            key={p.id}
+            type="button"
+            onClick={() => onOpen(p)}
+            className="group flex w-full items-center gap-1.5 text-left text-sm"
+          >
+            <span className="text-coral transition-transform duration-150 group-hover:translate-x-0.5">↗</span>
+            <span className="text-coral underline decoration-coral/40 underline-offset-2 transition-colors duration-150 group-hover:decoration-coral">
+              {p.title}
+            </span>
+            {p.location && <span className="text-xs text-ink-soft/70">· {p.location}</span>}
+          </button>
+        ))}
       </div>
     </div>
   );

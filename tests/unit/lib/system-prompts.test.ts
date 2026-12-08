@@ -384,6 +384,12 @@ describe('library prompts', () => {
     expect(libraryOverviewSystemPrompt('OVERVIEW', 3)).not.toContain(PROMPT_CACHE_BREAK);
   });
 
+  it('libraryOverviewSystemPrompt: asks for the named pathways as a sources tag in the cached part; the pathway chat never does', () => {
+    const [stable] = parts(libraryOverviewSystemPrompt('OVERVIEW', 3, 'GROUNDING'));
+    expect(stable).toContain('<pathway_sources>["pathway-id-1","pathway-id-2"]</pathway_sources>');
+    expect(libraryPathwaySystemPrompt('DOC')).not.toContain('<pathway_sources>');
+  });
+
   it('libraryOverviewSystemPrompt: states the pathway count so the model never counts', () => {
     expect(libraryOverviewSystemPrompt('X', 11)).toContain('The library holds exactly 11 pathways');
     expect(libraryOverviewSystemPrompt('X', 1)).toContain('The library holds exactly 1 pathway —');

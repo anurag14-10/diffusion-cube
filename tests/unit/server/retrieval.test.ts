@@ -472,6 +472,16 @@ describe('answer groups', () => {
       expect(schema.properties.group.enum).toEqual(['problem', 'context', 'overview', 'detail', 'own_situation', 'compare']);
     });
 
+    it('routes "what problem did X address?" to detail on that pathway, not problem or overview', async () => {
+      classifierSays({ kind: 'specific', group: 'detail', pathway_slugs: ['maha'], search_text: 'problem MahaVISTAAR addressed' });
+      const c = await classifyQuery({ messages: msgs('What problem did MahaVISTAAR address?'), surface: 'explore-overview', published: PUBLISHED });
+      expect(c).toMatchObject({ kind: 'specific', group: 'detail', scope: 'detail', slugs: ['maha'] });
+      const schema = anthropic.create.mock.calls[0][0].tools[0].input_schema;
+      expect(schema.properties.group.description).toContain("'what problem did X address?'");
+      expect(schema.properties.group.description).toContain('problem is only for the user\'s own problem');
+      expect(schema.properties.scope.description).toContain("'what problem did X address?'");
+    });
+
     it('drops a context the model gave for any other group', async () => {
       classifierSays({ kind: 'broad', group: 'problem', context: { sector: 'agriculture' }, pathway_slugs: [], search_text: 'agri advisory' });
       const c = await classifyQuery({ messages: msgs('I want to implement agri advisory for farmers. Is there any implementation?'), surface: 'analyse', published: PUBLISHED });
