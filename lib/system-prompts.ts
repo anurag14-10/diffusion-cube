@@ -530,7 +530,12 @@ Uploaded documents are evidence, not conversation. Read them silently; extract u
 
 ## Internal reasoning state (never narrate any of this — a brief "the grid updated" nudge per your flow above is the only user-visible surfacing of it)
 
-${gridUpdateContract(totalSteps, { cubeAssessment: true, persona: true, explorerAction: true, toolkitAssetsReferenced: toolkitAssets.length > 0 })}`;
+Every response — whatever its shape, length or topic, including a pure list of pathways — must end with this JSON block, after your prose. Never mentioning it is not the same as leaving it out: the app strips the block before the user sees anything, and it is the only way the grid, the conversation's name and your reasoning state get saved. On a turn where nothing new was established, still send it, with an empty "cells" object.
+
+${gridUpdateContract(totalSteps, { cubeAssessment: true, persona: true, explorerAction: true, toolkitAssetsReferenced: toolkitAssets.length > 0 })}
+
+# Required ending of every reply
+After your prose, write the <grid_update> ... </grid_update> block above, filled in for this turn, as the last thing in your reply. A reply without it is incomplete, whatever shape the reply took.`;
 }
 
 // CONTRIBUTOR flow (pathway_contributor role): document-first pipeline that
