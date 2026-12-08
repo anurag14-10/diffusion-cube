@@ -93,6 +93,43 @@ function requiredRole(mode: string, flow: unknown): { role: Role; message: strin
     : { role: 'adopter', message: 'This needs the Adopter role.' };
 }
 
+// Sonnet 5.5 sometimes ends a companion reply without the <grid_update>
+// block its prompt asks for, most often after a long, list-shaped answer.
+// Without the block the turn's grid cells, the conversation's name and the
+// carried-forward reasoning state are all lost. One follow-up call over the
+// same system prompt (a cache hit) asks for just the block. The caller
+// appends it to the stream, and the client parses it wherever it lands.
+// Best effort: returns '' if the call fails or the block doesn't parse.
+const GRID_UPDATE_FOLLOW_UP =
+  'This message comes from the app, not the user. Your reply above is missing its <grid_update> block. Write only that block for your reply above, filled in for this turn exactly as your instructions describe, with nothing before or after it.';
+
+async function missingGridUpdate(
+  system: ReturnType<typeof systemForMode>,
+  history: Anthropic.MessageParam[],
+  reply: string,
+  context: { mode: string; flow?: string; design_id?: string }
+): Promise<string> {
+  try {
+    const res = await anthropic.messages.create({
+      ...GENERATION_SETTINGS,
+      max_tokens: 3072,
+      system,
+      messages: [
+        ...history,
+        { role: 'assistant', content: reply },
+        { role: 'user', content: GRID_UPDATE_FOLLOW_UP },
+      ],
+    });
+    recordAiUsage({ mode: context.mode, flow: context.flow, model: res.model, usage: res.usage, ok: true });
+    const text = res.content.map((b) => (b.type === 'text' ? b.text : '')).join('');
+    const block = text.match(/<grid_update>[\s\S]*?<\/grid_update>/)?.[0] ?? '';
+    return block && parseGridUpdate(block) ? block : '';
+  } catch (err) {
+    logError('api/chat', err, { ...context, kind: 'unexpected', path: '/api/chat', method: 'POST' });
+    return '';
+  }
+}
+
 // A long Contributor conversation stays well under this; it caps what one
 // request can send to Claude.
 const MAX_MESSAGES = 500;
@@ -395,6 +432,8 @@ async function handlePOST(req: Request) {
     );
   }
 
+  const system = systemForMode(mode, systemPrompt);
+  const cachedMessages = messagesForMode(mode, messages);
   const stream = await anthropic.messages.stream({
     ...GENERATION_SETTINGS,
     // A long companion reply plus its trailing <grid_update> JSON can run
@@ -406,8 +445,8 @@ async function handlePOST(req: Request) {
     // PATHWAY_DRAFT_MAX_TOKENS (lib/pathway-draft-stream.ts).
     max_tokens:
       mode === 'companion' ? 12288 : mode === 'extract-insights' ? 1536 : mode === 'pathway-draft' ? PATHWAY_DRAFT_MAX_TOKENS : 6144,
-    system: systemForMode(mode, systemPrompt),
-    messages: messagesForMode(mode, messages),
+    system,
+    messages: cachedMessages,
   });
 
   const encoder = new TextEncoder();
@@ -441,6 +480,19 @@ async function handlePOST(req: Request) {
               path: '/api/chat',
               method: 'POST',
             });
+          }
+        }
+        // See missingGridUpdate. Only after a finished reply: a cut-off one
+        // (max_tokens) is incomplete anyway.
+        if (mode === 'companion' && stopReason === 'end_turn' && fullResponse.trim() && !fullResponse.includes('<grid_update')) {
+          const block = await missingGridUpdate(system, cachedMessages, fullResponse.trim(), {
+            mode,
+            flow,
+            design_id: designId,
+          });
+          if (block) {
+            fullResponse += `\n\n${block}`;
+            controller.enqueue(encoder.encode(`\n\n${block}`));
           }
         }
         controller.close();
