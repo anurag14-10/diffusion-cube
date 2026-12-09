@@ -201,6 +201,31 @@ function parseMeta(value: unknown): ParsedGridUpdate['meta'] {
   return meta as ParsedGridUpdate['meta'];
 }
 
+const PATHWAY_ACTION_TYPES = ['none', 'generate', 'revise', 'publish'] as const;
+
+// Lenient like the toolkit parsers above: a bare "generate" string, or a
+// type in another case, still counts. Anything else is no action — the
+// client branches on `type`, so an unknown shape must not reach it as a
+// truthy object with no recognisable type (which silently drafted nothing).
+function parsePathwayAction(value: unknown): ParsedGridUpdate['pathwayAction'] {
+  const raw = typeof value === 'string' ? { type: value } : value;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const entry = raw as Record<string, unknown>;
+  const type = str(entry.type).toLowerCase() as (typeof PATHWAY_ACTION_TYPES)[number];
+  if (!PATHWAY_ACTION_TYPES.includes(type)) return undefined;
+  return { type, instruction: str(entry.instruction) };
+}
+
+// Text that announces a first draft — the contributor prompt's step 4 reply
+// ("Thanks — drafting your pathway from this now."). The model has been seen
+// to write it with pathwayAction "none" and flowStep 3, so nothing was
+// drafted and the contributor was left waiting; the client starts the draft
+// when the reply says it's starting one (see runTurn in
+// lib/adoption-conversation.ts).
+export function announcesDraft(prose: string): boolean {
+  return /\bdrafting (?:your|the) pathway\b/i.test(prose);
+}
+
 export function parseGridUpdate(text: string): ParsedGridUpdate | null {
   const match = text.match(/<grid_update>([\s\S]*?)<\/grid_update>/);
   if (!match) return null;
@@ -211,7 +236,7 @@ export function parseGridUpdate(text: string): ParsedGridUpdate | null {
       meta: parseMeta(parsed.meta),
       pathwaysReferenced: parsed.pathwaysReferenced,
       flowStep: typeof parsed.flowStep === 'number' ? parsed.flowStep : undefined,
-      pathwayAction: parsed.pathwayAction,
+      pathwayAction: parsePathwayAction(parsed.pathwayAction),
       explorerAction: parsed.explorerAction,
       toolkitAssetCandidates: parseToolkitAssetCandidates(parsed.toolkitAssetCandidates),
       toolkitAssetMentions: parseToolkitAssetMentions(parsed.toolkitAssetMentions),

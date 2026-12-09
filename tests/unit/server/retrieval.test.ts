@@ -26,7 +26,7 @@ import {
   buildGrounding, classifyQuery, CLASSIFIER_MODEL, groupPatterns, matchContext, openPathwayGrounding, reconcile, RELAX_BELOW_PATHWAYS, type UnitHit,
 } from '@/lib/retrieval';
 import {
-  BROAD_DEEP_PATHWAYS, BROAD_UNITS_PER_PATHWAY, DISCOVERY_EXTRA_PATHWAYS, DISCOVERY_FULL_PATHWAYS, DISCOVERY_LESSONS_PER_PATHWAY, TOKEN_BUDGETS,
+  BROAD_DEEP_PATHWAYS, BROAD_UNITS_PER_PATHWAY, DISCOVERY_EXTRA_PATHWAYS, DISCOVERY_FULL_PATHWAYS, DISCOVERY_LESSONS_PER_PATHWAY, SEARCH_QUERY_CHARS, TOKEN_BUDGETS,
 } from '@/lib/retrieval-budgets';
 import { estimateTokens } from '@/lib/tokens';
 
@@ -234,6 +234,23 @@ describe('buildGrounding', () => {
     const [name, args] = admin.rpc.mock.calls[0];
     expect(name).toBe('match_pathway_units');
     expect(args).toMatchObject({ query_embedding: '[0.1,0.2]', query_text: 'data sharing', match_count: 40, filter_slugs: null });
+  });
+
+  it('contributor turn with uploaded documents: searches by the start of the message only (DB statement timeout)', async () => {
+    // A contributor turn skips the classifier, so its search text is the
+    // whole message — three uploaded documents took the keyword search past
+    // the database's 8s statement timeout and failed the turn.
+    const upload = `--- Uploaded: report.docx ---\n${'handpump complaint village block ticket '.repeat(400)}`;
+    units = [unit('maha', 1)];
+    await buildGrounding({ surface: 'contribute', messages: msgs(upload), flow: 'contributor' });
+    const [name, args] = admin.rpc.mock.calls[0];
+    expect(name).toBe('match_pathway_units');
+    expect((args as { query_text: string }).query_text).toBe(upload.slice(0, SEARCH_QUERY_CHARS));
+    expect(vi.mocked(embedTexts).mock.calls[0][0]).toEqual([upload.slice(0, SEARCH_QUERY_CHARS)]);
+    // A normal question is searched as typed.
+    admin.rpc.mockClear();
+    await buildGrounding({ surface: 'contribute', messages: msgs('How did they fund jal sevaks?'), flow: 'contributor' });
+    expect((admin.rpc.mock.calls[0][1] as { query_text: string }).query_text).toBe('How did they fund jal sevaks?');
   });
 
   it(`UC2 (compare): at most ${BROAD_UNITS_PER_PATHWAY} lessons from any one pathway, so others aren't crowded out`, async () => {

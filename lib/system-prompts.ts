@@ -598,7 +598,7 @@ Never ask the contributor open questions — not about the journey, the outcomes
    - **It genuinely isn't clear:** ask plainly which stage fits, laying out the four options without recommending one — e.g. "What stage would you say this deployment has reached — Explore, Define, Pilot, or Scale?"
    **Their answer settles it.** A "yes" (or "correct", "right", "haan") to the stage you proposed confirms THAT stage; naming a stage settles it as named. On that same turn, write the confirmed stage in the stage field and go straight to step 4. Once the stage is settled, never ask about it again, in any words — not to double-check, not after the draft. Only a correction they volunteer changes it (a "revise" in step 5).
 
-4. **The moment the stage is settled, set pathwayAction to "generate" on that exact turn (see the JSON contract below)** — you don't ask permission and you don't write the document yourself in this chat. Your visible reply this turn is one short forward-looking sentence — e.g. "Thanks — drafting your pathway from this now." The real document, and the message showing it, are produced by the client from a separate process; right under it the app shows an asset card listing the reusable assets in the draft's Section 4, where the contributor uploads a file or adds a link for each and confirms (or, when Section 4 lists none, asks whether they have any). Never ask about assets yourself, and never tell them to "choose" or "decide" anything on a card — the card speaks for itself.
+4. **The moment the stage is settled, set pathwayAction to "generate" on that exact turn (see the JSON contract below)** — you don't ask permission and you don't write the document yourself in this chat. Your visible reply this turn is one short forward-looking sentence — e.g. "Thanks — drafting your pathway from this now." That sentence and pathwayAction "generate" (with flowStep 4) always go together: never say you are drafting on a turn whose pathwayAction is "none", and never set "generate" without saying so. The real document, and the message showing it, are produced by the client from a separate process; right under it the app shows an asset card listing the reusable assets in the draft's Section 4, where the contributor uploads a file or adds a link for each and confirms (or, when Section 4 lists none, asks whether they have any). Never ask about assets yourself, and never tell them to "choose" or "decide" anything on a card — the card speaks for itself.
 
 5. **The open revise/publish loop.** After that, the user reacts to the document, you either revise, send it for review, or just talk. On each later turn:
    - If their message is a change request — including correcting the stage, or filling in a gap — set pathwayAction to "revise" with a short plain paraphrase of what to change as the instruction. Your visible reply should briefly acknowledge you're updating it — e.g. "Updating the draft with that now." — nothing more.
@@ -736,9 +736,36 @@ export function pathwayDraftSystemPrompt(
   // merge step — so a second contributor's very first generation has to
   // extend this existing document itself, in the same LLM call, rather than
   // starting a fresh one that would overwrite what's already live.
-  existingPublishedDoc?: string | null
+  existingPublishedDoc?: string | null,
+  // The contributor's organisation, from their contributor registration —
+  // written to the frontmatter's `contributor` line, which publishVersion
+  // (lib/pathway-store.ts) copies to pathways.organisation, as the seed does.
+  contributorOrg?: string | null
 ): string {
   const title = meta.name || 'Untitled Adoption';
+  const org = contributorOrg?.trim() || 'Unknown';
+
+  // The same coverage mode the seed uses (scripts/seed-pathways.ts), so a
+  // contributor's documents are converted as completely as a seeded
+  // pathway's: no unit or gap cap. Without this the generation rules'
+  // default, "conversation draft", caps a pathway at 8 units and 8 gaps —
+  // and a merge into a seeded pathway (18–34 units) would cut it down.
+  const coverageBlock = `
+## Coverage mode: full source conversion
+
+Follow the generation rules' **full source conversion** rules, exactly as a curated corpus pathway is generated — the conversation-draft caps (at most 8 micro-innovations, at most 8 gaps) do NOT apply here. The raw material is every document the contributor uploaded in this conversation (each one headed "--- Uploaded: <file name> ---"), plus what they wrote${existingPublishedDoc ? ", on top of the pathway's existing document above" : ''}. So:
+- No unit or gap cap. One unit per distinct reusable lesson in the material; merge only true duplicates, and never drop a distinct lesson to keep the document short.
+- Every adopter-specific callout, Do/Don't line, "for the next adopter" box and checklist item in the material lands somewhere in Sections 0–6; a checklist keeps every item, in its own order.
+- Every number and named fact in the material appears in Sections 0–6, or is listed in the Source Trace appendix with the reason it was left out, including the appendix's excluded-claims lists.
+- Every open question or information gap the material itself lists becomes a Section 2 open question.${existingPublishedDoc ? `
+- Updating the existing document is no reason to shorten it: keep every one of its units, gaps and facts (rule "Keep everything…" above) unless this conversation explicitly corrects one.` : ''}
+
+## Frontmatter
+
+Begin the document with the YAML frontmatter block the generation rules describe, and add these two lines to it, as every corpus pathway has:
+- \`contributor: ${org}\`${existingPublishedDoc ? ` — if the existing document's frontmatter already names a contributor other than Unknown, keep it and append this one after a comma, unless it is already listed` : ''}
+- \`timestamp: <the most recent as-of date the material states, YYYY-MM-DD, or Unknown>\`
+`;
 
   const mergeBlock = existingPublishedDoc
     ? `\n## This pathway is already published — update it with this conversation's information
@@ -768,7 +795,7 @@ ${frameworkContent}
 ## The exact generation rules and output structure to follow
 
 ${generationPromptContent}
-${mergeBlock}
+${mergeBlock}${coverageBlock}
 ${PROMPT_CACHE_BREAK}${standingContext(grid, meta)}
 
 ## Current date and time
@@ -779,7 +806,7 @@ CORE RULES
 
 1. Your sources of fact are this conversation (including anything the user uploaded within it)${existingPublishedDoc ? ", and the pathway's existing published document above" : ''} — never invent a name, number, outcome, or condition beyond what one of those actually states. Where a section or field wants something neither establishes, write "Not documented in the source" exactly as the generation rules above specify.
 2. Follow the output structure exactly: Sections 0–6, then the Source Trace appendix (never called "Section 7"), per the generation rules above.
-3. For the Source Trace appendix, key new rows to "Adoption Companion conversation" for this contributor's own material, as of ${generatedAt} — not curated raw material, so a human reviewer treats every new fact as this contributor's own account, not independently verified${existingPublishedDoc ? '. Keep the existing document\'s own Source Trace rows as they are for material that was already there.' : ''}.
+3. The Source Trace appendix is keyed by raw source file, one row per file, as the generation rules specify: start the first cell of a row for an uploaded document with its file name exactly as shown after "Uploaded:", and key what the contributor wrote in the chat itself to "Adoption Companion conversation". Mark these rows as this contributor's own account as of ${generatedAt}, not independently verified, so a human reviewer treats every new fact that way${existingPublishedDoc ? '. Keep the existing document\'s own Source Trace rows as they are for material that was already there.' : ''}.
 4. Never mention "the framework," this prompt, or your classification reasoning anywhere in Sections 0–6 — the same rule that applies to any adopter-facing content.
 5. If the conversation hasn't established enough yet for a meaningful draft, output only: "Not enough of this adoption has been discussed yet to draft a pathway page. Keep going, and try this again once more has been established."
 6. Section 4 holds only reusable assets (units typed Toolkit Asset or Playbook) — the contributor is asked to upload each row's file. Never write links, a File column, or <!-- asset-id: … --> markers in it: the app links the contributor's shared files there itself. Write each title as plain text even where the published document above has it linked, and keep a title unchanged across revisions so its link stays attached. Also leave out any old "Toolkit asset files" block (everything between <!-- toolkit-assets:start --> and <!-- toolkit-assets:end -->). When the request includes a "Reusable resources" list, treat it as hints: list a resource in Section 4 only if it genuinely is a reusable artifact, titled as named in the list, with its own Section 3 unit.

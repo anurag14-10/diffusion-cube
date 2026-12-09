@@ -296,6 +296,33 @@ describe('document-generation prompts', () => {
     expect(pathwayDraftSystemPrompt(FRAMEWORK, GENERATION, GRID, META, AT)).not.toContain('This pathway is already published');
   });
 
+  it('pathwayDraftSystemPrompt: full source conversion, as the seed — no 8-unit cap', () => {
+    const prompt = pathwayDraftSystemPrompt(FRAMEWORK, GENERATION, GRID, META, AT);
+    expect(prompt).toContain('Coverage mode: full source conversion');
+    expect(prompt).toContain('conversation-draft caps (at most 8 micro-innovations, at most 8 gaps) do NOT apply');
+    expect(prompt).toContain('One unit per distinct reusable lesson');
+    // Source Trace keyed per uploaded file, like the seed's per-source rows.
+    expect(prompt).toContain('its file name exactly as shown after "Uploaded:"');
+    // The no-shortening rule only exists for a merge.
+    expect(prompt).not.toContain('Updating the existing document is no reason to shorten it');
+    expect(pathwayDraftSystemPrompt(FRAMEWORK, GENERATION, GRID, META, AT, 'LIVE-DOC')).toContain(
+      'Updating the existing document is no reason to shorten it'
+    );
+  });
+
+  it('pathwayDraftSystemPrompt: frontmatter contributor and timestamp, like a seeded pathway', () => {
+    const prompt = pathwayDraftSystemPrompt(FRAMEWORK, GENERATION, GRID, META, AT, null, '  Tekdi  ');
+    expect(prompt).toContain('`contributor: Tekdi`');
+    expect(prompt).toContain('`timestamp: <the most recent as-of date');
+    expect(prompt).not.toContain('append this one after a comma');
+    // No registration → "Unknown", as the seed writes.
+    expect(pathwayDraftSystemPrompt(FRAMEWORK, GENERATION, GRID, META, AT)).toContain('`contributor: Unknown`');
+    // Merging keeps the existing document's contributor and appends.
+    expect(pathwayDraftSystemPrompt(FRAMEWORK, GENERATION, GRID, META, AT, 'LIVE-DOC', 'Tekdi')).toContain(
+      'append this one after a comma'
+    );
+  });
+
   it('pathwayDraftSystemPrompt: falls back to "Untitled Adoption" and placeholder meta', () => {
     const prompt = pathwayDraftSystemPrompt(FRAMEWORK, GENERATION, {}, {}, AT);
     expect(prompt).toContain('titled "Untitled Adoption"');

@@ -9,6 +9,7 @@ import {
   DISCOVERY_EXTRA_PATHWAYS,
   DISCOVERY_FULL_PATHWAYS,
   DISCOVERY_LESSONS_PER_PATHWAY,
+  SEARCH_QUERY_CHARS,
   TOKEN_BUDGETS,
 } from '@/lib/retrieval-budgets';
 import {
@@ -354,10 +355,16 @@ export async function classifyQuery(opts: {
 
 // ── 2. Search ─────────────────────────────────────────────────────────────
 
+// What a search actually sends: the start of the search text, within
+// SEARCH_QUERY_CHARS (see lib/retrieval-budgets.ts).
+export function boundedSearchText(searchText: string): string {
+  return searchText.length > SEARCH_QUERY_CHARS ? searchText.slice(0, SEARCH_QUERY_CHARS) : searchText;
+}
+
 async function queryVector(searchText: string): Promise<string | null> {
   if (!searchText) return null;
   try {
-    const [v] = await embedTexts([searchText]);
+    const [v] = await embedTexts([boundedSearchText(searchText)]);
     return v ? toPgVector(v) : null;
   } catch {
     // embedTexts logged it; search by keywords alone.
@@ -384,7 +391,7 @@ export async function hybridSearch(opts: {
   const vector = opts.vector !== undefined ? opts.vector : await queryVector(opts.searchText);
   const { data, error } = await createAdminClient().rpc('match_pathway_units', {
     query_embedding: vector,
-    query_text: opts.searchText || null,
+    query_text: boundedSearchText(opts.searchText) || null,
     filter_slugs: opts.slugs?.length ? opts.slugs : null,
     filter_dimension: opts.dimension ?? null,
     filter_stage: opts.stage ?? null,

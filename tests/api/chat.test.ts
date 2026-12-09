@@ -660,7 +660,7 @@ describe('POST /api/chat — signed-in modes: happy paths', () => {
     ['companion', 'contributor', ['pathway_contributor'], 12288, true, 'contribute'],
     ['extract-insights', undefined, ['adopter'], 1536, false, 'analyse'],
     ['extract-insights', 'contributor', ['pathway_contributor'], 1536, false, 'contribute'],
-    ['pathway-draft', undefined, ['pathway_contributor'], 50000, false, 'contribute'],
+    ['pathway-draft', undefined, ['pathway_contributor'], 96000, false, 'contribute'],
     ['analysis-doc', undefined, ['adopter'], 6144, false, 'analyse'],
     ['executive-summary', undefined, ['adopter'], 6144, false, 'analyse'],
   ])('%s (flow %s) streams Claude text back', async (mode, flow, roles, maxTokens, cached, area) => {
@@ -779,7 +779,7 @@ describe('POST /api/chat — signed-in modes: happy paths', () => {
       expect(text).not.toContain(PATHWAY_DRAFT_COMPLETE_MARKER);
       await vi.waitFor(() => expect(admin.ops('sys_errors', 'insert')).toHaveLength(1));
       const row = admin.ops('sys_errors', 'insert')[0].payload as { message: string; context: Record<string, unknown> };
-      expect(row.message).toContain(`pathway-draft ended without finishing (stop_reason: ${stopReason ?? 'none'}, max_tokens: 50000)`);
+      expect(row.message).toContain(`pathway-draft ended without finishing (stop_reason: ${stopReason ?? 'none'}, max_tokens: 96000)`);
       expect(row.context).toMatchObject({ mode: 'pathway-draft', design_id: 'd1', kind: 'unexpected' });
       // The tokens were still spent.
       await vi.waitFor(() => expect(admin.ops('ai_usage', 'insert')).toHaveLength(1));

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  announcesDraft,
   ANALYSIS_DOC_MARKER,
   ASSET_SHARE_MARKER,
   EXEC_SUMMARY_MARKER,
@@ -62,6 +63,21 @@ describe('parseGridUpdate', () => {
       toolkitAssetMentions: undefined,
       toolkitAssetsReferenced: undefined,
     });
+  });
+
+  it('accepts a bare-string or differently-cased pathwayAction, and drops an unrecognised one', () => {
+    expect(parseGridUpdate(block({ cells: {}, pathwayAction: 'generate' }))?.pathwayAction).toEqual({ type: 'generate', instruction: '' });
+    expect(parseGridUpdate(block({ cells: {}, pathwayAction: { type: 'Generate' } }))?.pathwayAction).toEqual({ type: 'generate', instruction: '' });
+    expect(parseGridUpdate(block({ cells: {}, pathwayAction: { type: 'draft' } }))?.pathwayAction).toBeUndefined();
+    expect(parseGridUpdate(block({ cells: {}, pathwayAction: {} }))?.pathwayAction).toBeUndefined();
+    expect(parseGridUpdate(block({ cells: {}, pathwayAction: ['generate'] }))?.pathwayAction).toBeUndefined();
+  });
+
+  it('announcesDraft: the step-4 "drafting your pathway" reply, nothing else', () => {
+    expect(announcesDraft('Thanks — drafting your pathway from this now.')).toBe(true);
+    expect(announcesDraft('Drafting the pathway now.')).toBe(true);
+    expect(announcesDraft('Updating the draft with that now.')).toBe(false);
+    expect(announcesDraft('What stage would you say this deployment has reached?')).toBe(false);
   });
 
   it('parses a contributor pathwayAction', () => {
