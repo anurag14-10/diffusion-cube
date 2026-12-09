@@ -30,6 +30,7 @@ import {
   type ToolkitAssetMention,
 } from '@/lib/toolkit-assets';
 import {
+  announcesDraft,
   parseGridUpdate,
   stripGridUpdate,
   ANALYSIS_DOC_MARKER,
@@ -441,6 +442,30 @@ export function sharedAssetLinks(messages: Message[]): Section4Link[] {
   return links;
 }
 
+// The document a contributor's draft for this pathway must merge into: its
+// latest version (pathway_versions), which is what an admin's publish puts
+// live next (latestVersion in lib/pathway-store.ts). content_cache alone
+// isn't enough — only "Send for review" writes it, so a seeded pathway
+// (scripts/seed-pathways.ts) has a published version but an empty cache, and
+// a new contributor would draft from zero and, once approved, replace the
+// whole seeded document. content_cache stays as the fallback for a pathway
+// with no version yet. Readable here because pathway_versions' RLS lets the
+// pathway's contributors (this user, once joined) and admins select it.
+async function loadPathwayMergeBase(
+  supabase: ReturnType<typeof createClient>,
+  pathwayId: string,
+  contentCache: string | null | undefined
+): Promise<string | null> {
+  const { data } = await supabase
+    .from('pathway_versions')
+    .select('content')
+    .eq('pathway_id', pathwayId)
+    .order('version_number', { ascending: false })
+    .limit(1)
+    .maybeSingle();
+  return (data?.content as string | undefined) || contentCache || null;
+}
+
 // A file candidate must name a file actually uploaded in this conversation,
 // and a link must appear verbatim in something the contributor typed — the
 // model has been seen to "correct" a pasted link into a URL nobody gave,
@@ -756,13 +781,14 @@ export function useAdoptionConversation({ initial, pathwayId, onCreated, onChang
         .eq('id', pid)
         .maybeSingle();
       if (!data) return;
+      const mergeBase = await loadPathwayMergeBase(supabase, pid, data.content_cache);
       updatePathwayDoc((prev) => ({
         ...prev,
         reviewRequested: data.review_requested ?? false,
         assembledDesignDocId: data.assembled_design_doc_id ?? null,
         publishedDesignDocId: data.published_design_doc_id ?? null,
-        ...(data.content_cache ? {
-          pathwayPublishedContent: data.content_cache,
+        ...(mergeBase ? {
+          pathwayPublishedContent: mergeBase,
           pathwayPublishedSlug: data.slug,
         } : {}),
       }));
@@ -844,11 +870,12 @@ export function useAdoptionConversation({ initial, pathwayId, onCreated, onChang
       if (pathwayId) {
         const supabase = createClient();
         const { data } = await supabase.from('pathways').select('slug, content_cache, review_requested, assembled_design_doc_id, published_design_doc_id').eq('id', pathwayId).maybeSingle();
-        if (data?.content_cache) {
-          existingPublishedDoc = data.content_cache;
+        const mergeBase = data ? await loadPathwayMergeBase(supabase, pathwayId, data.content_cache) : null;
+        if (data && mergeBase) {
+          existingPublishedDoc = mergeBase;
           updatePathwayDoc((prev) => ({
             ...prev,
-            pathwayPublishedContent: data.content_cache,
+            pathwayPublishedContent: mergeBase,
             pathwayPublishedSlug: data.slug,
             reviewRequested: data.review_requested ?? false,
             assembledDesignDocId: data.assembled_design_doc_id ?? prev.assembledDesignDocId,
@@ -2187,7 +2214,21 @@ export function useAdoptionConversation({ initial, pathwayId, onCreated, onChang
       // Drafting runs in the background (runDraftJob) so the chat and the
       // cards stay usable while it's written; the pane and a note in the
       // chat show it's running. "publish" only raises a card, so it's quick.
-      const pathwayAction = lastParsed?.pathwayAction;
+      let pathwayAction = lastParsed?.pathwayAction;
+      // The reply announced the first draft ("drafting your pathway…") but
+      // its action didn't ask for one — seen with pathwayAction "none" and
+      // flowStep 3, which left the contributor waiting on a draft that never
+      // started. Only before any draft exists: later turns revise, and
+      // "revise" needs an instruction this text doesn't give.
+      if (
+        flow === 'contributor' &&
+        (!pathwayAction || pathwayAction.type === 'none') &&
+        announcesDraft(finalContent) &&
+        !pathwayDocRef.current.content &&
+        !(conversationRef.current?.messages ?? []).some((m) => m.content.includes(PATHWAY_DOC_MARKER))
+      ) {
+        pathwayAction = { type: 'generate', instruction: '' };
+      }
       if (flow === 'contributor' && pathwayAction && pathwayAction.type !== 'none') {
         if (fromCard && pathwayAction.type !== 'publish') {
           // Ignored — see fromCard above.

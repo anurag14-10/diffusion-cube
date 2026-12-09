@@ -18,6 +18,15 @@ export const EMBED_CHUNK_OVERLAP_TOKENS = 50;
 export const GTE_CHARS_PER_TOKEN = 4;
 export const EMBED_CHUNK_CHARS = EMBED_CHUNK_TOKENS * GTE_CHARS_PER_TOKEN;
 export const EMBED_CHUNK_OVERLAP_CHARS = EMBED_CHUNK_OVERLAP_TOKENS * GTE_CHARS_PER_TOKEN;
+// The longest search text a message is searched by, for both halves of
+// match_pathway_units. A contributor's turn has no classifier (it would only
+// paraphrase pasted documents), so its search text is the whole message,
+// uploaded documents included: three short documents (8.7k chars) took the
+// keyword half 15s and hit the database's 8s statement timeout, failing the
+// chat turn. The first 400 gte tokens (~1.6k chars, ~0.5s) already say what
+// the deployment is about, and gte-small reads no more than 512 anyway.
+export const SEARCH_QUERY_TOKENS = 400;
+export const SEARCH_QUERY_CHARS = SEARCH_QUERY_TOKENS * GTE_CHARS_PER_TOKEN;
 
 // ── Prompt budgets (Claude tokens) ────────────────────────────────────────
 // Sized for claude-sonnet-5-5's tokenizer. Raised ~1.2x from the Sonnet 4.6

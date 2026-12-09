@@ -25,6 +25,6 @@ describe('completedPathwayDraft', () => {
   });
 
   it('allows a full-source pathway in one reply', () => {
-    expect(PATHWAY_DRAFT_MAX_TOKENS).toBe(50000);
+    expect(PATHWAY_DRAFT_MAX_TOKENS).toBe(96000);
   });
 });

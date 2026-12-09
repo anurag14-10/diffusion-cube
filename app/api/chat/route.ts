@@ -400,7 +400,13 @@ async function handlePOST(req: Request) {
   } else if (mode === 'extract-insights') {
     systemPrompt = documentInsightSystemPrompt(frameworkContent, grid ?? EMPTY_GRID);
   } else if (mode === 'pathway-draft') {
-    const generationPromptContent = await loadPathwayGenerationPrompt();
+    // The contributor's organisation for the frontmatter's `contributor`
+    // line, from their own registration (readable with their session, as
+    // /api/pathways/[id]/join reads it). Missing → "Unknown", as the seed writes.
+    const [generationPromptContent, { data: registration }] = await Promise.all([
+      loadPathwayGenerationPrompt(),
+      supabase.from('contributor_registrations').select('organisation_name').eq('user_id', user!.id).maybeSingle(),
+    ]);
     systemPrompt = pathwayDraftSystemPrompt(
       // Without the real-deployment examples a draft would copy in as the
       // contributor's own facts (lib/framework-for-generation.ts).
@@ -409,7 +415,8 @@ async function handlePOST(req: Request) {
       grid ?? EMPTY_GRID,
       meta ?? {},
       generatedAt,
-      typeof existingPublishedDoc === 'string' ? existingPublishedDoc : null
+      typeof existingPublishedDoc === 'string' ? existingPublishedDoc : null,
+      (registration?.organisation_name as string | null | undefined) ?? null
     );
   } else if (flow === 'contributor') {
     systemPrompt = contributorSystemPrompt(
