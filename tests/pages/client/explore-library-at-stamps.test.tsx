@@ -109,16 +109,53 @@ describe('ExploreLibrary stamps messages with `at` for the digest', () => {
     expect(updates).toEqual([]);
   });
 
-  it('a signed-out visitor is never saved, stamped or not', async () => {
-    stubFetch((c) => (c.url === '/api/chat' ? streamResponse(['Hi']) : undefined));
-    render(
-      <ExploreLibrary
-        initialConversation={{ id: 'x', pathway_slug: null, pathway_title: null, messages: [{ role: 'user', content: 'q' }, { role: 'assistant', content: 'a' }] }}
-      />
-    );
-    await ask('hello');
+  it("a signed-out visitor's chat is saved through /api/explore/conversations, never through the browser's Supabase client", async () => {
+    window.localStorage.clear();
+    const { calls } = stubFetch((c) => {
+      if (c.url === '/api/chat') return streamResponse(['Hi']);
+      if (c.url === '/api/explore/conversations' && c.method === 'POST') return jsonResponse({ id: 'anon-1' }, 201);
+      if (c.url === '/api/explore/conversations' && c.method === 'PATCH') return new Response(null, { status: 204 });
+      return undefined;
+    });
+    render(<ExploreLibrary />);
+    const user = userEvent.setup();
+    await user.type(screen.getByPlaceholderText('Ask about what multiple adoptions have learned…'), 'hello{Enter}');
     await screen.findByText('Hi');
-    expect(updates).toEqual([]);
+
+    const saves = () => calls.filter((c) => c.url === '/api/explore/conversations');
+    await waitFor(() => expect(saves()).toHaveLength(1));
+    const created = saves()[0];
+    expect(created.method).toBe('POST');
+    const first = created.body as { token: string; pathwaySlug: unknown; messages: Record<string, unknown>[] };
+    expect(first.token).toMatch(/^[0-9a-f-]{36}$/);
+    expect(window.localStorage.getItem('cube-explore-visitor')).toBe(first.token);
+    expect(first.pathwaySlug).toBeNull();
+    expect(first.messages).toHaveLength(2);
+    expect(first.messages[0]).toMatchObject({ role: 'user', content: 'hello', at: expect.stringMatching(ISO) });
+    expect(first.messages[1]).toMatchObject({ role: 'assistant', content: 'Hi', at: expect.stringMatching(ISO) });
+
+    // The next reply updates the same row, from the same browser.
+    await ask('and then?');
+    await waitFor(() => expect(saves()).toHaveLength(2));
+    const updated = saves()[1];
+    expect(updated.method).toBe('PATCH');
+    expect(updated.body).toMatchObject({ id: 'anon-1', token: first.token });
+    expect((updated.body as { messages: unknown[] }).messages).toHaveLength(4);
+
     expect(inserts).toEqual([]);
+    expect(updates).toEqual([]);
+  });
+
+  it('a failed signed-out save leaves the chat working', async () => {
+    stubFetch((c) => {
+      if (c.url === '/api/chat') return streamResponse(['Still here']);
+      if (c.url === '/api/explore/conversations') return jsonResponse({ error: 'x' }, 500);
+      return undefined;
+    });
+    render(<ExploreLibrary />);
+    const user = userEvent.setup();
+    await user.type(screen.getByPlaceholderText('Ask about what multiple adoptions have learned…'), 'hello{Enter}');
+    expect(await screen.findByText('Still here')).toBeTruthy();
+    expect(screen.getByPlaceholderText('Ask a follow-up…')).toBeTruthy();
   });
 });

@@ -139,7 +139,7 @@ export default async function AdminUsagePage() {
 
         <Section
           title="Activity"
-          note="Conversations are saved chats, counted by when they were started. Explore counts signed-in visitors only — signed-out library chats aren't saved. Thumbs up / down are votes on Cube's replies, one per person per reply (a changed vote counts once, on the day it was last changed); Explore's include signed-out visitors."
+          note="Conversations are saved chats, counted by when they were started. Explore's include signed-out visitors' chats too, from when saving them began (earlier ones weren't kept). Thumbs up / down are votes on Cube's replies, one per person per reply (a changed vote counts once, on the day it was last changed); Explore's include signed-out visitors."
         >
           <div className="mb-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
             <Tile label="Published pathways" value={publishedPathways} />

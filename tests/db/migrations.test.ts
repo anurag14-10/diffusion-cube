@@ -550,8 +550,7 @@ describe('0046_activity_periods', () => {
   const raw = fs.readFileSync(path.join(DIR, '0046_activity_periods.sql'), 'utf8');
   const sql = sourceOf('0046_activity_periods.sql');
 
-  it('is the latest migration, additive only, and replaces functions without dropping anything', () => {
-    expect(files[files.length - 1]).toBe('0046_activity_periods.sql');
+  it('is additive only, and replaces functions without dropping anything', () => {
     const header = raw.split('\n').filter((l) => l.startsWith('--')).join('\n');
     expect(header).toMatch(/Additive only/);
     expect(sql).not.toMatch(/\b(drop|alter|create\s+table)\b/);
@@ -578,5 +577,65 @@ describe('0046_activity_periods', () => {
       expect(sql).toMatch(new RegExp(`grant\\s+execute\\s+on\\s+function\\s+public\\.${name}\\(\\)\\s+to\\s+service_role`));
     }
     expect(sql).toMatch(/asia\/kolkata/); // keeps 0041's IST error days
+  });
+});
+
+// Signed-out /explore chats are saved too (lib/anonymous-conversations.ts,
+// app/api/explore/conversations/route.ts).
+describe('0047_anonymous_library_conversations', () => {
+  const raw = fs.readFileSync(path.join(DIR, '0047_anonymous_library_conversations.sql'), 'utf8');
+  const sql = sourceOf('0047_anonymous_library_conversations.sql');
+  const header = raw.split('\n').filter((l) => l.startsWith('--')).join('\n');
+  const fn = (name: string) => {
+    const m = sql.match(new RegExp(`create\\s+or\\s+replace\\s+function\\s+public\\.${name}\\([\\s\\S]*?\\$\\$;`));
+    expect(m).not.toBeNull();
+    return m![0];
+  };
+
+  it('is the latest migration, names its replaced functions in capitals and drops no table, view, column or function', () => {
+    expect(files[files.length - 1]).toBe('0047_anonymous_library_conversations.sql');
+    expect(header).toMatch(/REPLACED/);
+    expect(header).not.toMatch(/DESTRUCTIVE/);
+    expect(sql).not.toMatch(/\bdrop\s+(table|view|column|function)\b/);
+  });
+
+  it('lets a row have no user_id, and then requires a visitor_key in the anon:<sha256> shape — never both, never neither', () => {
+    expect(sql).toMatch(/alter\s+table\s+public\.library_conversations\s+alter\s+column\s+user_id\s+drop\s+not\s+null/);
+    expect(sql).toMatch(/add\s+column\s+if\s+not\s+exists\s+visitor_key\s+text/);
+    expect(sql).toMatch(/\(user_id\s+is\s+not\s+null\s+and\s+visitor_key\s+is\s+null\)/);
+    expect(sql).toMatch(/\(user_id\s+is\s+null\s+and\s+visitor_key\s+~\s+'\^anon:\[0-9a-f\]\{64\}\$'\)/);
+  });
+
+  it('adds no client policy, so a row without a user_id stays server-only', () => {
+    expect(sql).not.toMatch(/create\s+policy/);
+    expect(sql).not.toMatch(/disable\s+row\s+level\s+security/);
+    expect(sql).not.toMatch(/grant\s+[\w\s,]+\s+on\s+(table\s+)?public\.library_conversations/);
+  });
+
+  it('counts a signed-out conversation as a person in both digest functions', () => {
+    for (const name of ['admin_digest_stats', 'admin_digest_input']) {
+      const f = fn(name);
+      expect(f).toMatch(/coalesce\(l\.user_id::text,\s*l\.visitor_key\)/);
+      expect(f).not.toMatch(/count\(distinct\s+user_id\)/);
+      expect(f).toMatch(/security\s+definer/);
+      expect(f).toMatch(/set\s+search_path\s*=\s*public/);
+    }
+    expect(fn('admin_digest_stats')).toMatch(/count\(distinct\s+person\)\s+from\s+in_period/);
+    expect(fn('admin_digest_input')).toMatch(/partition\s+by\s+p\.person/);
+    expect(fn('admin_digest_input')).toMatch(/join\s+voters\s+vo\s+on\s+vo\.voter\s*=\s*n\.person/);
+  });
+
+  it('the replaced input still never carries a user id, visitor key or email, and numbers people at random', () => {
+    const f = fn('admin_digest_input');
+    const built = f.match(/jsonb_build_object\([\s\S]*?\)\s*order\s+by/g)!.join('\n');
+    expect(built).not.toMatch(/user_id|visitor_key|email|name|voter/);
+    expect(f).toMatch(/row_number\(\)\s+over\s*\(\s*order\s+by\s+random\(\)\s*\)/);
+  });
+
+  it('keeps both functions callable by the service role only', () => {
+    for (const sig of ['admin_digest_stats\\(int,\\s*timestamptz\\)', 'admin_digest_input\\(int\\)']) {
+      expect(sql).toMatch(new RegExp(`revoke\\s+all\\s+on\\s+function\\s+public\\.${sig}\\s+from\\s+public,\\s*anon,\\s*authenticated`));
+      expect(sql).toMatch(new RegExp(`grant\\s+execute\\s+on\\s+function\\s+public\\.${sig}\\s+to\\s+service_role`));
+    }
   });
 });

@@ -46,6 +46,9 @@ const PUBLIC_PATHS = [
   // too. The route itself requires a session for Analyse/Contribute replies
   // and rate-limits per account or per IP.
   '/api/feedback',
+  // Saves a signed-out /explore visitor's chat. The route refuses a caller
+  // with a session, rate-limits per IP and only updates the caller's own row.
+  '/api/explore/conversations',
 ];
 
 // x-user-email is trusted by server components ((app)/layout.tsx, /analyse,

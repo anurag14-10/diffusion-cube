@@ -67,6 +67,7 @@ describe('proxy — anonymous visitors', () => {
     '/api/auth/send-email',
     '/api/errors/client',
     '/api/feedback',
+    '/api/explore/conversations',
   ];
 
   it.each(publicPaths)('lets an anonymous request through to %s', async (path) => {

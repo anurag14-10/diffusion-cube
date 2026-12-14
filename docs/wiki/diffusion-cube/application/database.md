@@ -62,7 +62,7 @@ erDiagram
 | `pathway_source_chunks` (`0042`) | `id`, `source_id`, `pathway_id`, `chunk_index`, `text`, `embedding vector(384)`, unique `(source_id, chunk_index)` | `source_id`→`pathway_sources` cascade; `pathway_id`→`pathways` cascade | RLS on, **no policies**. HNSW cosine index on `embedding` |
 | `pathway_contributors` | `id`, `pathway_id`, `user_id`, `org_id`, `role`, unique `(pathway_id,user_id)` | `pathway_id`→`pathways` cascade; `user_id`→`auth.users` cascade; `org_id`→`organisations` set null | Signed-in select-all; insert-own row only. No delete policy (leaving goes through the service role) |
 | `contribution_units` | `unit_internal_id`, `pathway_id`, `design_id`, `user_id`, `section`, `unit_type`, `dimension`, `stage`, `published_at`, `content`. Toolkit-asset columns from `0034`: `asset_kind` (`file`\|`link`), `asset_name`, `purpose`, `reuse_condition`, `storage_path`, `file_name`, `mime_type`, `size_bytes`, `link_url` (`https://` only), `share_consent`, `share_consented_at`. Unique `(pathway_id, unit_internal_id)` | `pathway_id`→`pathways` cascade; `design_id`→`designs` set null | Select: own rows plus anyone's published rows (signed-in). **No client write policies** since `0034`. Every write goes through service-role routes. A `contribution_units_toolkit_asset_shape` check enforces the shape of a toolkit-asset row |
-| `library_conversations` | `id`, `user_id`, `pathway_slug`, `pathway_title`, `messages` jsonb | `user_id`→`auth.users` cascade | Full owner CRUD |
+| `library_conversations` | `id`, `user_id` (nullable since `0047`), `visitor_key`, `pathway_slug`, `pathway_title`, `messages` jsonb | `user_id`→`auth.users` cascade | Full owner CRUD on rows with a `user_id`. A signed-out visitor's row has `user_id` null and `visitor_key = 'anon:'` + a salted hash of the browser's token (check: exactly one of the two). No policy matches those rows, so only the service role reads/writes them (`/api/explore/conversations`, admin pages) |
 
 ### The `published_pathways` view (`0042`)
 
@@ -180,6 +180,7 @@ Postgres functions are PUBLIC-executable by default. Each function below therefo
 | 0040 | `pathways_member_rls.sql` | Replaces "signed-in users can view pathways" with **contributors-of-that-pathway or `admin` role only**. Code that needs every pathway reads listing columns with the service role |
 | 0041 | `admin_usage_stats_ist.sql` | Redefines `admin_usage_stats()` to group errors per day by IST. Additive |
 | 0042 | `pathway_storage.sql` | **Destructive.** `pgvector`. New `pathways` lifecycle and card columns. New tables `pathway_versions`, `pathway_units`, `pathway_sources`, `pathway_source_chunks`. Functions `match_pathway_units`, `match_source_chunks`. **Drops the `published_pathways` table and recreates it as a view.** Adds the `pathway-sources` bucket |
+| 0047 | `anonymous_library_conversations.sql` | `library_conversations.user_id` nullable, `visitor_key` + owner check, so signed-out `/explore` chats are saved. **Replaces** `admin_digest_stats()`/`admin_digest_input()` so a person is `coalesce(user_id::text, visitor_key)`. No new policy (`0043`–`0046` are not yet listed here — wiki due for refresh) |
 
 ## Source files
 

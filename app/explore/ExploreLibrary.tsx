@@ -21,8 +21,8 @@ import { newMessageId, type FeedbackVote } from '@/lib/message-feedback';
 // `notice` marks a client-made status bubble (a rejected request) — shown, but
 // never sent back to /api/chat as history and never saved.
 // `id` is set on each finished reply so it can be rated (thumbs up/down);
-// `feedback` is the visitor's own vote on it, kept with a signed-in visitor's
-// saved chat so it survives a reload. `at` is when the message was sent
+// `feedback` is the visitor's own vote on it, kept with the saved chat (so a
+// signed-in visitor sees it again after a reload). `at` is when the message was sent
 // (ISO time) — the admin Feedback Digest's SQL (migration 0045) reads it,
 // with role, content and pathway_slug; keep them in step.
 type ChatMessage = {
@@ -37,12 +37,14 @@ type ChatMessage = {
 };
 type View = 'library' | 'chat';
 
-// A signed-in visitor's saved chat (library_conversations) — an anonymous
-// visitor never has any of these, and their own chats stay purely in-memory.
-// Listed in the sidebar's "Recent Explorations" (alongside Analyse
-// sessions), not as blocks on this page — reopened here via ?open=<id>,
-// resolved server-side into `initialConversation` (see app/explore/page.tsx).
-// pathway_slug holds the LibraryPathway's `id` (column name is generic).
+// A saved chat (library_conversations). A signed-in visitor's are listed in
+// the sidebar's "Recent Explorations" (alongside Analyse sessions), not as
+// blocks on this page — reopened here via ?open=<id>, resolved server-side
+// into `initialConversation` (see app/explore/page.tsx). A signed-out
+// visitor's chats are saved too (migration 0047, /api/explore/conversations)
+// but can't be reopened: they belong to no account and no browser can read
+// them back. pathway_slug holds the LibraryPathway's `id` (column name is
+// generic).
 interface SavedConversation {
   id: string;
   pathway_slug: string | null;
@@ -70,6 +72,28 @@ const accentText: Record<Accent, string> = {
 // the first one even while it is still streaming in.
 function visibleReply(text: string): string {
   return stripPathwaySourcesTag(stripToolkitAssetsTag(text));
+}
+
+// A signed-out visitor's browser token: sent with every save of their chat so
+// /api/explore/conversations lets this browser, and only this one, keep
+// updating the rows it created (the server stores only a hash of it). Kept in
+// localStorage; when storage is unavailable (blocked, private mode) a token
+// for this page load is used instead, so saving still works for this visit.
+const VISITOR_TOKEN_KEY = 'cube-explore-visitor';
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+let pageVisitorToken: string | null = null;
+
+function visitorToken(): string {
+  try {
+    const stored = window.localStorage.getItem(VISITOR_TOKEN_KEY);
+    if (stored && UUID.test(stored)) return stored;
+    const fresh = crypto.randomUUID();
+    window.localStorage.setItem(VISITOR_TOKEN_KEY, fresh);
+    return fresh;
+  } catch {
+    pageVisitorToken ??= crypto.randomUUID();
+    return pageVisitorToken;
+  }
 }
 
 const accentBadge: Record<Accent, string> = {
@@ -116,18 +140,23 @@ export default function ExploreLibrary({
   const [view, setView] = useState<View>(initialConversation ? 'chat' : 'library');
   const bottomRef = useRef<HTMLDivElement>(null);
 
-  // Signed-in only — see SavedConversation's comment. currentConversationId
-  // tracks which row (if any) this chat continues, so saves after the first
-  // one update in place instead of creating a new row per turn.
+  // currentConversationId tracks which row (if any) this chat continues, so
+  // saves after the first one update in place instead of creating a new row
+  // per turn — for signed-in and signed-out visitors alike.
   const [currentConversationId, setCurrentConversationId] = useState<string | null>(initialConversation?.id ?? null);
 
-  // Upserts the current conversation for a signed-in visitor — fire-and-
-  // forget, called right after each assistant reply finishes so a refresh
-  // mid-conversation never loses anything, and so it shows up promptly under
-  // the sidebar's "Recent Explorations". Silent on failure: this is a
-  // convenience cache, not the primary experience.
+  // Upserts the current conversation — fire-and-forget, called right after
+  // each assistant reply finishes so a refresh mid-conversation never loses
+  // anything, and so a signed-in visitor's shows up promptly under the
+  // sidebar's "Recent Explorations". A signed-in visitor's is written by the
+  // browser under RLS; a signed-out visitor's through
+  // /api/explore/conversations. Silent on failure: saving must never get in
+  // the way of the chat itself.
   async function saveConversation(history: ChatMessage[], pathway: LibraryPathway | null | undefined) {
-    if (!signedIn) return;
+    if (!signedIn) {
+      await saveSignedOut(history, pathway);
+      return;
+    }
     const supabase = createClient();
     if (currentConversationId) {
       await supabase
@@ -142,6 +171,35 @@ export default function ExploreLibrary({
       .select('id')
       .single();
     if (data) setCurrentConversationId(data.id);
+  }
+
+  async function saveSignedOut(history: ChatMessage[], pathway: LibraryPathway | null | undefined) {
+    try {
+      const token = visitorToken();
+      if (currentConversationId) {
+        await fetch('/api/explore/conversations', {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: currentConversationId, token, messages: history }),
+        });
+        return;
+      }
+      const res = await fetch('/api/explore/conversations', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          token,
+          pathwaySlug: pathway?.id ?? null,
+          pathwayTitle: pathway?.title ?? null,
+          messages: history,
+        }),
+      });
+      if (!res.ok) return;
+      const body = (await res.json().catch(() => null)) as { id?: unknown } | null;
+      if (typeof body?.id === 'string') setCurrentConversationId(body.id);
+    } catch {
+      // Offline or blocked — the chat carries on unsaved.
+    }
   }
 
   const filtered = allPathways.filter((p) => {
@@ -344,8 +402,9 @@ export default function ExploreLibrary({
   }
 
   // Keeps the visitor's thumbs vote on the rated reply. The vote itself was
-  // already recorded by /api/feedback; for a signed-in visitor with a saved
-  // chat the row is updated too, so the chosen thumb is shown after a reload.
+  // already recorded by /api/feedback; when the chat has been saved the row
+  // is updated too (so a signed-in visitor sees the chosen thumb after a
+  // reload, and the saved copy matches what the visitor saw).
   function setMessageFeedback(messageId: string, vote: FeedbackVote | null) {
     const next = messages.map((m) => {
       if (m.id !== messageId) return m;
@@ -358,6 +417,8 @@ export default function ExploreLibrary({
         .from('library_conversations')
         .update({ messages: next.filter((m) => !m.notice), updated_at: new Date().toISOString() })
         .eq('id', currentConversationId);
+    } else if (!signedIn && currentConversationId) {
+      void saveSignedOut(next.filter((m) => !m.notice), null);
     }
   }
 

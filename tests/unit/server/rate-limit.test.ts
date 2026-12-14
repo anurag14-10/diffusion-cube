@@ -78,6 +78,7 @@ describe('checkRateLimit', () => {
     ['anon-error', 20, 200],
     ['chat-user', 30, 300],
     ['feedback', 30, 500],
+    ['explore-save', 60, 2000],
   ])('uses the default limits for %s', async (scope, perMin, perDay) => {
     await checkRateLimit(getRequest(URL, { ip: '1.2.3.4' }), scope);
     expect(lastArgs()).toMatchObject({ p_per_min: perMin, p_per_day: perDay });

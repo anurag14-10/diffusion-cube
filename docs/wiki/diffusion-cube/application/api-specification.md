@@ -62,6 +62,13 @@ A signed-out call to a removed path gets 401 from `proxy.ts`. A signed-in call g
 | DELETE | `/api/toolkit-assets/[id]` | `app/api/toolkit-assets/[id]/route.ts` | uploader only, unpublished only | Removes one of the caller's own assets before it goes live. Someone else's asset gets 404, and an already-live asset gets 409. The row is deleted first, then the file, then the asset is dropped from `pathways.content_cache` |
 | GET | `/api/toolkit-assets/[id]/download` | `app/api/toolkit-assets/[id]/download/route.ts` | public for a published asset; an unpublished one goes only to its uploader or an admin (404 for everyone else) | Streams the file through the route, so the storage URL is never exposed (`Content-Disposition` attachment, `nosniff`, `no-store`). A link asset gets a 302 to its https URL. `?preview=1` shows a PDF, image, or text file inline (text as sandboxed `text/plain`) |
 
+## Explore (signed-out chat saving)
+
+| Method | Path | File | Auth | Notes |
+|---|---|---|---|---|
+| POST | `/api/explore/conversations` | `app/api/explore/conversations/route.ts` | **no session** (in `PUBLIC_PATHS`); a caller *with* a session gets 400, since a signed-in visitor's chat is saved by the browser under RLS | Saves a signed-out visitor's new `/explore` chat (migration `0047`). Order: per-IP rate limit (`explore-save`) → 429; body over 4 MiB → 413; JSON/shape → 400 (`token` a UUID kept in the browser's localStorage, `messages` whitelisted by `savedMessages()` in `lib/anonymous-conversations.ts`, `notice` bubbles dropped; optional `pathwaySlug`/`pathwayTitle`). Inserts with the service role: `user_id` null, `visitor_key` = salted hash of the token (the raw token is never stored). Returns 201 `{id}` |
+| PATCH | `/api/explore/conversations` | same | same | `{id, token, messages}` replaces the messages of that row only if its `visitor_key` matches the token and `user_id` is null; otherwise 404 (unknown and someone else's look the same). 204 on success |
+
 ## Wiki (public/browse)
 
 | Method | Path | Handler | Auth | Purpose |

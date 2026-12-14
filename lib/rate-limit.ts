@@ -8,7 +8,7 @@ import { logError } from '@/lib/errors';
 // withErrorHandling records), per account for signed-in /api/chat callers.
 // Limits come from env vars so they can change without a code change.
 
-export type RateLimitScope = 'explore' | 'client-error' | 'anon-error' | 'chat-user' | 'feedback';
+export type RateLimitScope = 'explore' | 'client-error' | 'anon-error' | 'chat-user' | 'feedback' | 'explore-save';
 
 // <env>_PER_MIN / <env>_PER_DAY override each scope's defaults. The per-IP
 // scopes share the EXPLORE_RATE_LIMIT_* values (20 / 200). A signed-in
@@ -25,6 +25,12 @@ const LIMITS: Record<RateLimitScope, { env: string; perMin: number; perDay: numb
   // per IP otherwise. Cheap writes, but a ceiling keeps a script from
   // stuffing message_feedback.
   feedback: { env: 'FEEDBACK_RATE_LIMIT', perMin: 30, perDay: 500 },
+  // Saving a signed-out visitor's /explore chat (/api/explore/conversations),
+  // per IP. One save follows each Cube reply (itself capped by 'explore' at
+  // 20 / 200) and each thumbs vote, so this sits well above both — and
+  // leaves room for several visitors behind one shared IP (an office, a
+  // campus, mobile carrier NAT).
+  'explore-save': { env: 'EXPLORE_SAVE_RATE_LIMIT', perMin: 60, perDay: 2000 },
 };
 
 function limitFromEnv(name: string, fallback: number): number {
